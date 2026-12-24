@@ -1,6 +1,7 @@
 namespace WingAudioEngineerBridge.Audio;
 
-public sealed record StereoMeasurement(double? Correlation, double LeftRms, double RightRms);
+public sealed record StereoMeasurement(double? Correlation, double LeftRms, double RightRms,
+    double LeftPeak, double RightPeak, double MidRms, double SideRms);
 public sealed record SpectrumSnapshot(int Input, int SampleRate, DateTimeOffset CapturedAt, IReadOnlyList<SpectrumBin> Bins);
 public sealed record StereoSnapshot(int LeftInput, int RightInput, int SampleRate, DateTimeOffset CapturedAt, StereoMeasurement Measurement);
 public sealed record SpectralBalanceSnapshot(DateTimeOffset CapturedAt, IReadOnlyList<SpectrumSummary> Summaries);
@@ -73,7 +74,8 @@ public sealed class AudioWindow
             throw new ArgumentOutOfRangeException(nameof(inputs), "Input is outside the capture channel count.");
         lock (_gate)
         {
-            if (_count < WindowSize || DateTimeOffset.UtcNow - _capturedAt > TimeSpan.FromSeconds(2))
+            var age = DateTimeOffset.UtcNow - _capturedAt;
+            if (_count < WindowSize || age < TimeSpan.Zero || age > TimeSpan.FromSeconds(2))
                 throw new InvalidOperationException("A fresh, complete audio window is not available.");
 
             var result = new float[inputs.Length][];

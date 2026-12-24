@@ -18,11 +18,25 @@ public sealed record AudioCaptureState(
     IReadOnlyList<AudioMeasurement> Measurements,
     IReadOnlyList<AudioAdvice> Advice,
     DateTimeOffset? AdviceEvaluatedAt,
-    DateTimeOffset? SpectrumEvaluatedAt);
+    DateTimeOffset? SpectrumEvaluatedAt,
+    Guid? CaptureId = null,
+    long ContinuityEpoch = 0,
+    bool ContinuityPending = false)
+{
+    public bool IsFreshAt(DateTimeOffset now)
+    {
+        var age = now - UpdatedAt;
+        return Active && LastError is null && !ContinuityPending && age >= TimeSpan.Zero && age <= TimeSpan.FromSeconds(2) &&
+            InputChannels is >= 1 and <= 48 && Measurements.Count == InputChannels &&
+            BufferFrames > 0 && SampleRate > 0;
+    }
+}
 
 public sealed class ASIOCaptureManager : IAsyncDisposable
 {
     private const int QueueCapacity = 4;
+    private readonly AudioMappings _mappings;
+    private readonly AdvisorSettings _advisorSettings;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private AsioDevice? _device;
     private Channel<AudioBlock>? _queue;
@@ -30,12 +44,21 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
     private int _inputChannels;
     private long _overruns;
     private long _sequence;
+    private long _lastDroppedSequence;
+    private long _lastProcessedSequence;
     private string? _lastError;
     private AudioWindow? _window;
+    private KWeightedLoudness? _loudness;
     private Task? _spectralTask;
     private SpectralResult? _spectralResult;
     private AudioCaptureState _state = new(
         false, null, 0, 0, 0, 0, null, DateTimeOffset.UtcNow, Array.Empty<AudioMeasurement>(), Array.Empty<AudioAdvice>(), null, null);
+
+    public ASIOCaptureManager(AudioMappings mappings, AdvisorSettings advisorSettings)
+    {
+        _mappings = mappings;
+        _advisorSettings = advisorSettings;
+    }
 
     public AudioCaptureState State
     {
@@ -44,22 +67,60 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
             var state = Volatile.Read(ref _state);
             var error = Volatile.Read(ref _lastError);
             var spectrum = Volatile.Read(ref _spectralResult);
+            if (spectrum is not null && !ReferenceEquals(spectrum.Window, Volatile.Read(ref _window)))
+                spectrum = null;
             return state with
             {
                 LastError = error ?? state.LastError,
+                Overruns = Interlocked.Read(ref _overruns),
+                ContinuityPending = Interlocked.Read(ref _lastDroppedSequence) > Interlocked.Read(ref _lastProcessedSequence),
                 Advice = spectrum is null ? state.Advice : state.Advice.Concat(spectrum.Advice).ToArray(),
                 SpectrumEvaluatedAt = spectrum?.CapturedAt
             };
         }
     }
 
-    public SpectrumSnapshot GetSpectrum(int input) =>
-        Volatile.Read(ref _window)?.Spectrum(input)
-        ?? throw new InvalidOperationException("Audio capture is not active.");
+    public SpectrumSnapshot GetSpectrum(int input)
+    {
+        var window = FreshWindow();
+        var result = window.Spectrum(input);
+        if (!ReferenceEquals(window, Volatile.Read(ref _window)) || !State.IsFreshAt(DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("Capture changed while the spectrum was being read.");
+        return result;
+    }
 
-    public StereoSnapshot GetStereo(int leftInput, int rightInput) =>
-        Volatile.Read(ref _window)?.Stereo(leftInput, rightInput)
-        ?? throw new InvalidOperationException("Audio capture is not active.");
+    public StereoSnapshot GetStereo(int leftInput, int rightInput)
+    {
+        var window = FreshWindow();
+        var result = window.Stereo(leftInput, rightInput);
+        if (!ReferenceEquals(window, Volatile.Read(ref _window)) || !State.IsFreshAt(DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("Capture changed while stereo data was being read.");
+        return result;
+    }
+
+    private AudioWindow FreshWindow()
+    {
+        if (!State.IsFreshAt(DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("Fresh, continuous audio capture is required.");
+        return Volatile.Read(ref _window) ?? throw new InvalidOperationException("Audio capture is not active.");
+    }
+
+    public LoudnessSnapshot GetStereoLoudness(int leftInput, int rightInput)
+    {
+        var state = State;
+        if (!state.IsFreshAt(DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("Fresh ASIO capture is required for loudness.");
+        if (state.SampleRate != 48000)
+            throw new NotSupportedException("K-weighted loudness is currently available only at 48000 Hz.");
+        var window = Volatile.Read(ref _loudness)
+            ?? throw new InvalidOperationException("Fresh K-weighted audio is not available.");
+        var mapping = _mappings.Get();
+        var result = window.Stereo(leftInput, rightInput, DateTimeOffset.UtcNow, mapping);
+        if (!ReferenceEquals(window, Volatile.Read(ref _loudness)) || !ReferenceEquals(mapping, _mappings.Get()) ||
+            !State.IsFreshAt(DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("The capture changed while loudness was being read.");
+        return result;
+    }
 
     public static IReadOnlyList<string> GetDeviceNames()
     {
@@ -140,11 +201,15 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
 
                 _inputChannels = inputChannels;
                 Volatile.Write(ref _window, new AudioWindow(inputChannels, device.CurrentSampleRate));
+                Volatile.Write(ref _loudness, device.CurrentSampleRate == 48000
+                    ? new KWeightedLoudness(inputChannels, device.CurrentSampleRate) : null);
                 Volatile.Write(ref _spectralResult, null);
                 _queue = queue;
                 _processingTask = Task.Run(() => ProcessBlocksAsync(queue.Reader));
                 Interlocked.Exchange(ref _overruns, 0);
                 Interlocked.Exchange(ref _sequence, 0);
+                Interlocked.Exchange(ref _lastDroppedSequence, 0);
+                Interlocked.Exchange(ref _lastProcessedSequence, 0);
                 Volatile.Write(ref _lastError, null);
                 Volatile.Write(ref _state, new AudioCaptureState(
                     true,
@@ -155,7 +220,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                     0,
                     null,
                     DateTimeOffset.UtcNow,
-                    Array.Empty<AudioMeasurement>(), Array.Empty<AudioAdvice>(), null, null));
+                    Array.Empty<AudioMeasurement>(), Array.Empty<AudioAdvice>(), null, null, Guid.NewGuid()));
 
                 device.AudioCaptured += OnAudioCaptured;
                 device.DriverResetRequest += OnDriverResetRequest;
@@ -180,6 +245,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                     _queue = null;
                     _processingTask = null;
                     Volatile.Write(ref _window, null);
+                    Volatile.Write(ref _loudness, null);
                     Volatile.Write(ref _lastError, exception.Message);
                     Volatile.Write(ref _state, new AudioCaptureState(
                         false, null, 0, 0, 0, Interlocked.Read(ref _overruns), exception.Message,
@@ -251,6 +317,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
 
                 _device = null;
                 Volatile.Write(ref _window, null);
+                Volatile.Write(ref _loudness, null);
                 Volatile.Write(ref _spectralResult, null);
                 _queue = null;
                 _processingTask = null;
@@ -319,6 +386,8 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
             else
             {
                 Interlocked.Increment(ref _overruns);
+                Interlocked.Exchange(ref _lastDroppedSequence, sequence);
+                Volatile.Write(ref _loudness, null);
             }
         }
         catch (Exception exception)
@@ -340,7 +409,11 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
     private async Task ProcessBlocksAsync(ChannelReader<AudioBlock> reader)
     {
         var accumulator = new AudioAdviceAccumulator(_inputChannels);
+        var tones = new SustainedToneTracker(_inputChannels);
+        KWeightedLoudness? mappedWindow = null;
+        AudioMappingConfiguration? lastMapping = null;
         long previousSequence = 0;
+        var previousCapturedAt = default(DateTimeOffset);
         await foreach (var block in reader.ReadAllAsync())
         {
             try
@@ -349,20 +422,41 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                     block.Samples.AsSpan(0, block.SampleCount),
                     _inputChannels);
                 var capturedAt = block.CapturedAt;
-                if (previousSequence != 0 && block.Sequence != previousSequence + 1)
+                if (CaptureContinuity.HasGap(previousSequence, block.Sequence, previousCapturedAt,
+                    capturedAt, block.Frames, State.SampleRate))
                 {
                     Volatile.Write(ref _window, new AudioWindow(_inputChannels, State.SampleRate));
+                    Volatile.Write(ref _loudness, State.SampleRate == 48000
+                        ? new KWeightedLoudness(_inputChannels, State.SampleRate) : null);
                     Volatile.Write(ref _spectralResult, null);
                     accumulator = new AudioAdviceAccumulator(_inputChannels);
+                    tones = new SustainedToneTracker(_inputChannels);
                     var state = Volatile.Read(ref _state);
-                    Volatile.Write(ref _state, state with { Advice = Array.Empty<AudioAdvice>(), AdviceEvaluatedAt = null });
+                    Volatile.Write(ref _state, state with { Advice = Array.Empty<AudioAdvice>(), AdviceEvaluatedAt = null,
+                        ContinuityEpoch = state.ContinuityEpoch + 1 });
                 }
                 previousSequence = block.Sequence;
+                previousCapturedAt = capturedAt;
                 Volatile.Read(ref _window)?.Append(block.Samples.AsSpan(0, block.SampleCount), capturedAt);
+                var loudness = Volatile.Read(ref _loudness);
+                var mapping = _mappings.Get();
+                if (loudness is not null && (!ReferenceEquals(loudness, mappedWindow) || !ReferenceEquals(mapping, lastMapping)))
+                {
+                    var left = mapping.DeviceName == State.DeviceName
+                        ? mapping.Mappings.FirstOrDefault(item => item.Role == "Stream Left")?.Input : null;
+                    var right = mapping.DeviceName == State.DeviceName
+                        ? mapping.Mappings.FirstOrDefault(item => item.Role == "Stream Right")?.Input : null;
+                    if (!left.HasValue || !right.HasValue || left == right || left > _inputChannels || right > _inputChannels)
+                        left = right = null;
+                    loudness.SetStreamInputs(left, right, mapping);
+                    mappedWindow = loudness;
+                    lastMapping = mapping;
+                }
+                loudness?.Append(block.Samples.AsSpan(0, block.SampleCount), capturedAt);
                 var current = Volatile.Read(ref _state);
-                var advice = accumulator.Add(measurements, capturedAt);
+                var advice = accumulator.Add(measurements, capturedAt, block.Frames, _advisorSettings.Get().PeakThresholds);
                 if (advice is not null && (_spectralTask is null || _spectralTask.IsCompleted))
-                    ScheduleSpectralAnalysis();
+                    ScheduleSpectralAnalysis(tones);
                 Volatile.Write(ref _state, current with
                 {
                     BufferFrames = block.Frames,
@@ -373,6 +467,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                     Advice = advice ?? current.Advice,
                     AdviceEvaluatedAt = advice is null ? current.AdviceEvaluatedAt : capturedAt
                 });
+                Interlocked.Exchange(ref _lastProcessedSequence, block.Sequence);
             }
 
             catch (ArgumentException exception)
@@ -386,7 +481,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
         }
     }
 
-    private void ScheduleSpectralAnalysis()
+    private void ScheduleSpectralAnalysis(SustainedToneTracker tones)
     {
         var window = Volatile.Read(ref _window);
         if (window is null) return;
@@ -397,7 +492,9 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                 var snapshot = window.SpectralBalance();
                 if (ReferenceEquals(window, Volatile.Read(ref _window)))
                     Volatile.Write(ref _spectralResult,
-                        new SpectralResult(snapshot.CapturedAt, SpectralAdvice.Evaluate(snapshot.Summaries, snapshot.CapturedAt)));
+                        new SpectralResult(window, snapshot.CapturedAt, SpectralAdvice.Evaluate(snapshot.Summaries, snapshot.CapturedAt)
+                            .Concat(tones.Evaluate(snapshot.Summaries, snapshot.CapturedAt))
+                            .Concat(SpectralOverlapAdvice.Evaluate(snapshot.Summaries, snapshot.CapturedAt)).ToArray()));
             }
             catch (InvalidOperationException)
             {
@@ -422,5 +519,5 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
     }
 
     private readonly record struct AudioBlock(float[] Samples, int SampleCount, int Frames, DateTimeOffset CapturedAt, long Sequence);
-    private sealed record SpectralResult(DateTimeOffset CapturedAt, IReadOnlyList<AudioAdvice> Advice);
+    private sealed record SpectralResult(AudioWindow Window, DateTimeOffset CapturedAt, IReadOnlyList<AudioAdvice> Advice);
 }

@@ -12,7 +12,8 @@ public sealed record AudioMeasurement(
     bool IsSilent);
 
 public sealed record SpectrumBin(double FrequencyHz, double LevelDbfs);
-public sealed record SpectrumSummary(double? LowFrequencyFraction, double RmsDbfs);
+public sealed record SpectrumSummary(double? LowFrequencyFraction, double RmsDbfs,
+    double? DominantFrequencyHz = null, double? DominantFraction = null, double BinWidthHz = 0);
 
 public static class DSPAnalysisEngine
 {
@@ -23,7 +24,7 @@ public static class DSPAnalysisEngine
     {
         if (left.IsEmpty || left.Length != right.Length)
             throw new ArgumentException("Stereo channels must contain equal, nonempty windows.");
-        double leftPower = 0, rightPower = 0, cross = 0;
+        double leftPower = 0, rightPower = 0, cross = 0, midPower = 0, sidePower = 0, leftPeak = 0, rightPeak = 0;
         for (var i = 0; i < left.Length; i++)
         {
             if (!float.IsFinite(left[i]) || !float.IsFinite(right[i]))
@@ -31,12 +32,19 @@ public static class DSPAnalysisEngine
             leftPower += (double)left[i] * left[i];
             rightPower += (double)right[i] * right[i];
             cross += (double)left[i] * right[i];
+            var mid = ((double)left[i] + right[i]) / 2;
+            var side = ((double)left[i] - right[i]) / 2;
+            midPower += mid * mid;
+            sidePower += side * side;
+            leftPeak = Math.Max(leftPeak, Math.Abs((double)left[i]));
+            rightPeak = Math.Max(rightPeak, Math.Abs((double)right[i]));
         }
         var denominator = Math.Sqrt(leftPower * rightPower);
         return new StereoMeasurement(
             denominator == 0 ? null : Math.Clamp(cross / denominator, -1, 1),
             Math.Sqrt(leftPower / left.Length),
-            Math.Sqrt(rightPower / left.Length));
+            Math.Sqrt(rightPower / left.Length), leftPeak, rightPeak,
+            Math.Sqrt(midPower / left.Length), Math.Sqrt(sidePower / left.Length));
     }
 
     public static AudioMeasurement Analyze(ReadOnlySpan<float> samples)
@@ -198,7 +206,8 @@ public static class DSPAnalysisEngine
             spectrum[index] = new Complex(sample * window, 0);
         }
         TransformForward(spectrum);
-        double lowPower = 0, totalPower = 0;
+        double lowPower = 0, totalPower = 0, dominantPower = 0;
+        int dominantBin = 0;
         for (var index = 1; index <= size / 2; index++)
         {
             var frequency = index * (double)sampleRate / size;
@@ -207,8 +216,15 @@ public static class DSPAnalysisEngine
             var power = weight * (spectrum[index].Real * spectrum[index].Real + spectrum[index].Imaginary * spectrum[index].Imaginary);
             totalPower += power;
             if (frequency < 120) lowPower += power;
+            if (power > dominantPower)
+            {
+                dominantPower = power;
+                dominantBin = index;
+            }
         }
-        return new SpectrumSummary(totalPower > 0 ? lowPower / totalPower : null, ToDbfs(Math.Sqrt(sumSquares / size)));
+        return new SpectrumSummary(totalPower > 0 ? lowPower / totalPower : null, ToDbfs(Math.Sqrt(sumSquares / size)),
+            totalPower > 0 ? dominantBin * (double)sampleRate / size : null,
+            totalPower > 0 ? dominantPower / totalPower : null, (double)sampleRate / size);
     }
 
     private static double ToDbfs(double magnitude) =>

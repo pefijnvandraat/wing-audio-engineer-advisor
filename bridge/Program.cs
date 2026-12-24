@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
 using WingAudioEngineerBridge.Audio;
 using WingAudioEngineerBridge.Analysis;
 using WingAudioEngineerBridge.Services;
@@ -20,7 +23,7 @@ if (!int.TryParse(portText, out var port) || port is < 1024 or > 65535)
     throw new InvalidOperationException("WING_ADVISOR_PORT must be a port number between 1024 and 65535.");
 }
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
-builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 8192);
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 32768);
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals);
 var historyPath = Path.Combine(
@@ -28,9 +31,29 @@ var historyPath = Path.Combine(
     "WingAudioEngineerAdvisor", $"history-{port}.json");
 builder.Services.AddSingleton(new ConsoleStateStore(historyPath));
 builder.Services.AddSingleton<ConsoleMonitor>();
-builder.Services.AddSingleton<AudioMappings>();
+builder.Services.AddSingleton<SnapshotStore>();
+var mappingsPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "WingAudioEngineerAdvisor", $"audio-mappings-{port}.json");
+builder.Services.AddSingleton(new AudioMappings(mappingsPath));
+var advisorSettingsPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "WingAudioEngineerAdvisor", $"advisor-settings-{port}.json");
+builder.Services.AddSingleton(new AdvisorSettings(advisorSettingsPath));
 builder.Services.AddSingleton<CopilotAdvisorService>();
 builder.Services.AddSingleton<ASIOCaptureManager>();
+var audioHistoryPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "WingAudioEngineerAdvisor", $"audio-history-{port}.json");
+builder.Services.AddSingleton(new AudioHistoryStore(audioHistoryPath));
+builder.Services.AddSingleton<AudioHistoryService>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<AudioHistoryService>());
+var adviceHistoryPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "WingAudioEngineerAdvisor", $"advice-history-{port}.json");
+builder.Services.AddSingleton(new AdviceTracker(adviceHistoryPath));
+builder.Services.AddSingleton<AdviceTrackingService>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<AdviceTrackingService>());
 
 var app = builder.Build();
 app.Use(async (context, next) =>
@@ -46,6 +69,11 @@ app.Use(async (context, next) =>
         return;
     }
 
+    if (context.Request.Method == "POST" && context.Request.Path == "/api/snapshot")
+    {
+        var limit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (limit is not null) limit.MaxRequestBodySize = SnapshotStore.MaximumBytes;
+    }
     await next();
 });
 app.UseDefaultFiles();
@@ -59,6 +87,35 @@ app.MapGet("/api/healthz", () => Results.Ok(new
     mode = "read-only",
     copilotChat = CopilotAdvisorService.IsEnabled ? "enabled" : "disabled"
 }));
+
+app.MapGet("/api/snapshot", (SnapshotStore snapshot, ConsoleStateStore state, ConsoleMonitor monitor) =>
+    Results.Ok(new { snapshot = snapshot.Current, comparisons = snapshot.Compare(state, monitor.Status, DateTimeOffset.UtcNow),
+        notice = "Imported offline snapshot, not current console state. Comparisons use only fresh readings from the active monitoring session." }));
+app.MapPost("/api/snapshot", async (HttpContext context, SnapshotStore snapshot) =>
+{
+    if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
+    if (context.Request.ContentLength > SnapshotStore.MaximumBytes) return Results.StatusCode(413);
+    try
+    {
+        using var buffer = new MemoryStream();
+        var chunk = new byte[16384];
+        int read;
+        while ((read = await context.Request.Body.ReadAsync(chunk, context.RequestAborted)) > 0)
+        {
+            if (buffer.Length + read > SnapshotStore.MaximumBytes) return Results.StatusCode(413);
+            buffer.Write(chunk, 0, read);
+        }
+        return Results.Ok(snapshot.Import(buffer.ToArray()));
+    }
+    catch (JsonException) { return Results.BadRequest(new { error = "Snapshot is not valid JSON." }); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+});
+app.MapDelete("/api/snapshot", (HttpContext context, SnapshotStore snapshot) =>
+{
+    if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
+    snapshot.Remove();
+    return Results.Ok(new { removed = true });
+});
 
 app.MapGet("/api/audio/devices", () =>
 {
@@ -80,12 +137,45 @@ app.MapGet("/api/audio/devices", () =>
 });
 
 app.MapGet("/api/audio/state", (ASIOCaptureManager capture) => Results.Ok(capture.State));
-app.MapGet("/api/demo/advice", (ASIOCaptureManager capture) =>
+app.MapGet("/api/audio/history", (AudioHistoryStore store, AudioHistoryService history, int? limit) =>
+{
+    if (limit is < 1 or > AudioHistoryStore.MaximumEntries)
+        return Results.BadRequest(new { error = $"Limit must be between 1 and {AudioHistoryStore.MaximumEntries}." });
+    return Results.Ok(new
+    {
+        status = history.Status,
+        entries = store.Recent(limit ?? 20),
+        notice = "Historical ASIO measurements from individual captured buffers, sampled every 10 seconds; not raw audio or integrated loudness."
+    });
+});
+app.MapGet("/api/demo/advice", (ASIOCaptureManager capture, AdvisorSettings settings) =>
 {
     var state = capture.State;
     if (state.Active || state.LastError is not null)
         return Results.Conflict(new { error = "Demo advice is unavailable while capture is active or has failed." });
-    return Results.Ok(DemoAdviceProvider.Create(DateTimeOffset.UtcNow));
+    return Results.Ok(DemoAdviceProvider.Create(DateTimeOffset.UtcNow, settings.Get().PeakThresholds));
+});
+app.MapGet("/api/advisor/settings", (AdvisorSettings settings) => Results.Ok(settings.Get()));
+app.MapPost("/api/advisor/settings", (HttpContext context, AdvisorSettings settings, AdvisorConfiguration configuration) =>
+{
+    if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
+    try { settings.Set(configuration); return Results.Ok(settings.Get()); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    catch (IOException exception) { return Results.Problem(title: "Could not save advisor settings", detail: exception.Message); }
+    catch (UnauthorizedAccessException exception) { return Results.Problem(title: "Could not save advisor settings", detail: exception.Message); }
+});
+app.MapGet("/api/advice/history", (AdviceTracker tracker, AdviceTrackingService service) =>
+    Results.Ok(new { status = service.Status, entries = tracker.Entries(),
+        notice = "Only derived ASIO observations are tracked. Stopped, failed or stale capture does not resolve an issue." }));
+app.MapPost("/api/advice/{id:guid}/status", (HttpContext context, Guid id, AdviceStatusRequest request, AdviceTracker tracker) =>
+{
+    if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
+    try { return Results.Ok(tracker.SetStatus(id, request.Status, DateTimeOffset.UtcNow)); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+    catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
+    catch (IOException exception) { return Results.Problem(title: "Could not save advice status", detail: exception.Message); }
+    catch (UnauthorizedAccessException exception) { return Results.Problem(title: "Could not save advice status", detail: exception.Message); }
 });
 
 app.MapGet("/api/audio/mappings", (AudioMappings mappings) => Results.Ok(mappings.Get()));
@@ -94,6 +184,8 @@ app.MapPost("/api/audio/mappings", (HttpContext context, AudioMappings mappings,
     if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
     try { mappings.Set(configuration); return Results.Ok(mappings.Get()); }
     catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    catch (IOException exception) { return Results.Problem(title: "Could not save audio mappings", detail: exception.Message); }
+    catch (UnauthorizedAccessException exception) { return Results.Problem(title: "Could not save audio mappings", detail: exception.Message); }
 });
 
 app.MapGet("/api/audio/spectrum/{input:int}", (ASIOCaptureManager capture, int input) =>
@@ -108,6 +200,14 @@ app.MapGet("/api/audio/stereo", (ASIOCaptureManager capture, int left, int right
     try { return Results.Ok(capture.GetStereo(left, right)); }
     catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
     catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+});
+
+app.MapGet("/api/audio/loudness", (ASIOCaptureManager capture, int left, int right) =>
+{
+    try { return Results.Ok(capture.GetStereoLoudness(left, right)); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+    catch (NotSupportedException exception) { return Results.Conflict(new { error = exception.Message }); }
 });
 
 app.MapPost("/api/audio/start", async (
@@ -270,27 +370,61 @@ app.MapGet("/api/console/monitor", (ConsoleMonitor monitor) => Results.Ok(monito
 app.MapGet("/api/console/history", (ConsoleStateStore store) => Results.Ok(new
 {
     observations = store.Observations(),
+    processing = store.Processing(),
     changes = store.Changes(),
     retention = "Locally persisted, up to 1000 observations and 1000 changes per listening port."
 }));
+app.MapGet("/api/change-comparisons", (ConsoleStateStore store, AudioHistoryStore audioHistory) =>
+    Results.Ok(AudioChangeComparisons.Create(store.Changes(), audioHistory.Recent(AudioHistoryStore.MaximumEntries))));
 app.MapGet("/api/report", (HttpContext context, ConsoleStateStore store, ConsoleMonitor monitor,
-    ASIOCaptureManager capture, AudioMappings mappings) =>
+    ASIOCaptureManager capture, AudioMappings mappings, AudioHistoryStore audioHistory, AudioHistoryService historyService,
+    AdviceTracker adviceTracker, AdviceTrackingService adviceTrackingService, SnapshotStore snapshot) =>
 {
+    SnapshotOutputPair? selectedPair;
+    try { selectedPair = SnapshotOutputPairs.Compare(snapshot.Current, context.Request.Query["foh"].FirstOrDefault(), context.Request.Query["stream"].FirstOrDefault()); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
     context.Response.Headers.ContentDisposition = "attachment; filename=\"wing-advisor-report.json\"";
+    var audio = capture.State;
+    var (streamLoudness, streamLoudnessStatus) = ReadStreamLoudness(capture, mappings);
     return Results.Ok(new
     {
         generatedAt = DateTimeOffset.UtcNow,
         notice = "Observations only; mappings are user-declared, hardware verification is required, and no raw audio is included.",
-        audio = capture.State,
-        audioFreshness = capture.State.Active && capture.State.LastError is null &&
-            DateTimeOffset.UtcNow - capture.State.UpdatedAt <= TimeSpan.FromSeconds(2) &&
-            capture.State.Measurements.Count > 0 ? "CURRENT" : "UNAVAILABLE OR STALE",
+        audio,
+        audioFreshness = audio.IsFreshAt(DateTimeOffset.UtcNow) ? "CURRENT" : "UNAVAILABLE OR STALE",
+        streamLoudness,
+        streamLoudnessStatus,
+        streamLoudnessNotice = "User-declared stereo mapping; gated integration resets on mapping changes or capture gaps, and is limited to six hours. The 4x interpolated peak may under-read. Neither measurement is compliance verified.",
         mappings = mappings.Get(),
         consoleMonitor = monitor.Status,
         observations = store.Observations(),
+        processing = store.Processing(),
         changes = store.Changes(),
+        audioChangeComparisons = AudioChangeComparisons.Create(store.Changes(), audioHistory.Recent(AudioHistoryStore.MaximumEntries)),
+        audioHistory = audioHistory.Recent(AudioHistoryStore.MaximumEntries),
+        audioHistoryStatus = historyService.Status,
+        importedSnapshot = snapshot.Current,
+        snapshotOutputPair = selectedPair,
+        snapshotComparisons = snapshot.Compare(store, monitor.Status, DateTimeOffset.UtcNow),
+        trackedAdvice = adviceTracker.Entries(),
+        adviceTrackingStatus = adviceTrackingService.Status,
+        audioHistoryNotice = "Historical per-buffer ASIO measurements sampled every 10 seconds; not raw audio or integrated loudness.",
         retention = "Locally persisted, up to 1000 observations and 1000 changes per listening port."
     });
+});
+app.MapGet("/api/report.csv", (HttpContext context, ConsoleStateStore store, ASIOCaptureManager capture,
+    AudioMappings mappings, AudioHistoryStore audioHistory, AdviceTracker adviceTracker, SnapshotStore snapshot, ConsoleMonitor monitor) =>
+{
+    SnapshotOutputPair? selectedPair;
+    try { selectedPair = SnapshotOutputPairs.Compare(snapshot.Current, context.Request.Query["foh"].FirstOrDefault(), context.Request.Query["stream"].FirstOrDefault()); }
+    catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    var changes = store.Changes();
+    var history = audioHistory.Recent(AudioHistoryStore.MaximumEntries);
+    var report = CsvReport.Create(DateTimeOffset.UtcNow, capture.State, mappings.Get(), store.Observations(),
+        store.Processing(), changes, history, adviceTracker.Entries(), AudioChangeComparisons.Create(changes, history),
+        snapshot.Current, snapshot.Compare(store, monitor.Status, DateTimeOffset.UtcNow), selectedPair);
+    var data = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(report)).ToArray();
+    return Results.File(data, "text/csv; charset=utf-8", "wing-advisor-report.csv");
 });
 app.MapPost("/api/console/monitor/start", async (HttpContext context, ConsoleMonitor monitor, ConsoleMonitorRequest request) =>
 {
@@ -312,6 +446,7 @@ app.MapPost("/api/chat", async (
     HttpContext context,
     CopilotAdvisorService copilot,
     ConsoleStateStore stateStore,
+    ConsoleMonitor monitor,
     ASIOCaptureManager capture,
     CopilotChatRequest request) =>
 {
@@ -337,9 +472,12 @@ app.MapPost("/api/chat", async (
 
     try
     {
+        var monitorStatus = monitor.Status;
+        var includeConsole = monitorStatus.Active && monitorStatus.LastError is null;
         var response = await copilot.AskAsync(
             request.Question.Trim(),
-            stateStore.CreatePromptContext(),
+            stateStore.CreatePromptContext(includeConsole ? monitorStatus.IpAddress : null,
+                includeConsole ? monitorStatus.StartedAt : null, includeConsole ? monitorStatus.Channels : null),
             request.IncludeAudio ? AudioPromptContext.Create(capture.State, DateTimeOffset.UtcNow) : null,
             context.RequestAborted);
         return Results.Ok(new { response });
@@ -372,6 +510,28 @@ app.MapPost("/api/chat", async (
 });
 
 app.Run();
+
+static (LoudnessSnapshot? Snapshot, string Status) ReadStreamLoudness(ASIOCaptureManager capture, AudioMappings mappings)
+{
+    var mapping = mappings.Get();
+    var state = capture.State;
+    if (!state.IsFreshAt(DateTimeOffset.UtcNow) || mapping.DeviceName != state.DeviceName ||
+        !mapping.UpdatedAt.HasValue || mapping.UpdatedAt > state.UpdatedAt)
+        return (null, "Fresh capture and a matching user-declared mapping are required.");
+    var left = mapping.Mappings.FirstOrDefault(entry => entry.Role == "Stream Left")?.Input;
+    var right = mapping.Mappings.FirstOrDefault(entry => entry.Role == "Stream Right")?.Input;
+    if (!left.HasValue || !right.HasValue || left == right || left > state.InputChannels || right > state.InputChannels)
+        return (null, "Two valid, distinct user-declared livestream inputs are required.");
+    try
+    {
+        var result = capture.GetStereoLoudness(left.Value, right.Value);
+        if (!ReferenceEquals(mapping, mappings.Get()))
+            return (null, "The livestream mapping changed while loudness was being read.");
+        return (result, "ASIO input pair; mapping and tap points are user-declared.");
+    }
+    catch (InvalidOperationException exception) { return (null, exception.Message); }
+    catch (NotSupportedException exception) { return (null, exception.Message); }
+}
 
 static bool IsAllowedOrigin(HttpContext context, int port) =>
     context.Request.Headers.Origin.ToString() is var origin &&

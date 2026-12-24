@@ -6,7 +6,7 @@ using WingAudioEngineerBridge.Console;
 namespace WingAudioEngineerBridge.Services;
 
 public sealed record ConsoleMonitorStatus(bool Active, string? IpAddress, IReadOnlyList<int> Channels,
-    DateTimeOffset? LastSuccess, string? LastError);
+    DateTimeOffset? LastSuccess, string? LastError, DateTimeOffset? StartedAt = null, string? DumpWarning = null);
 
 public sealed class ConsoleMonitor : IAsyncDisposable
 {
@@ -40,7 +40,7 @@ public sealed class ConsoleMonitor : IAsyncDisposable
                 _cancellation?.Dispose();
             }
             _cancellation = new CancellationTokenSource();
-            Volatile.Write(ref _status, new ConsoleMonitorStatus(true, ip.ToString(), channels.ToArray(), null, null));
+            Volatile.Write(ref _status, new ConsoleMonitorStatus(true, ip.ToString(), channels.ToArray(), null, null, DateTimeOffset.UtcNow));
             _task = RunAsync(ip, channels.ToArray(), _cancellation.Token);
         }
         finally { _gate.Release(); }
@@ -66,17 +66,28 @@ public sealed class ConsoleMonitor : IAsyncDisposable
     {
         var client = _clientFactory();
         var backoff = TimeSpan.FromSeconds(2);
+        var processingOffset = 0;
         try
         {
             while (true)
             {
                 try
                 {
-                    await client.ReadCycleAsync(ip, channels, observation =>
+                    var processingCount = Math.Min(20, channels.Length - processingOffset);
+                    var processingChannels = channels.Skip(processingOffset).Take(processingCount).ToArray();
+                    string? dumpWarning = null;
+                    await client.ReadPrioritizedMonitoringPassAsync(ip, channels, processingChannels, observation =>
                     {
                         _store.Save(ip.ToString(), observation);
-                        Volatile.Write(ref _status, Status with { LastSuccess = observation.RetrievedAt, LastError = null });
-                    }, cancellationToken);
+                        Volatile.Write(ref _status, Status with { LastSuccess = observation.RetrievedAt });
+                    }, processing => _store.SaveProcessing(ip.ToString(), processing), cancellationToken,
+                        dump => _store.SaveDump(ip.ToString(), dump), (channel, warning) =>
+                        {
+                            _store.RemoveDump(ip.ToString(), channel);
+                            dumpWarning = warning;
+                        });
+                    processingOffset = (processingOffset + processingCount) % channels.Length;
+                    Volatile.Write(ref _status, Status with { LastError = null, DumpWarning = dumpWarning });
                     backoff = TimeSpan.FromSeconds(2);
                     await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
                 }
