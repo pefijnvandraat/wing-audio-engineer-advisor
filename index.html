@@ -457,9 +457,9 @@
         if ([a.peakDbfs, b.peakDbfs].some(value => Number.isFinite(value) && value >= -3))
           row("A sampled peak is within 3 dB of full scale. Check headroom and the mapped signal path before adjusting anything.");
         const stereo = stereoViews[pair];
-        const stereoAge = stereo ? Date.now() - Date.parse(stereo.snapshot.capturedAt) : NaN;
+        const stereoAge = stereo?.snapshot ? Date.now() - Date.parse(stereo.snapshot.capturedAt) : NaN;
         if (stereo?.error) row(`${pair}: ${stereo.error}`);
-        else if (stereo && stereo.captureId === audioState.captureId &&
+        else if (stereo?.snapshot && stereo.captureId === audioState.captureId &&
             stereo.epoch === audioState.continuityEpoch && stereo.mappingRevision === mappings.revision &&
             stereo.snapshot.leftInput === left.input && stereo.snapshot.rightInput === right.input &&
             Number.isFinite(stereoAge) && stereoAge >= 0 && stereoAge <= 2000)

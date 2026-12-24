@@ -54,6 +54,38 @@ test("a failed local read is reported instead of looking like silence", async ()
   assert.match(vm.runInContext("stereoViews.FOH.error", c), /unavailable/);
 });
 
+test("combined view renders an unavailable pair and a successful pair independently", async () => {
+  const c = setup(async url => url.includes("left=1") ? { ok: false } : {
+    ok: true, json: async () => ({
+      leftInput: 3, rightInput: 4, sampleRate: 48000, capturedAt: new Date().toISOString(),
+      measurement: { leftRms: 0.5, rightRms: 0.5, leftPeak: 0.7, rightPeak: 0.7,
+        midRms: 0.5, sideRms: 0, correlation: 1 }
+    })
+  });
+  const elements = {
+    "engineering-title": {},
+    "engineering-content": { rows: [], replaceChildren() { this.rows = []; }, append(p) { this.rows.push(p.textContent); } },
+    "stream-loudness": { textContent: "Loudness" },
+    "mix-comparison": { textContent: "Comparison" }
+  };
+  c.document = { getElementById: id => elements[id], createElement: () => ({}) };
+  c.db = value => String(value);
+  vm.runInContext(`engineeringView = "combined";
+    mappings.deviceName = "synthetic";
+    mappings.updatedAt = audioState.updatedAt;
+    audioState.measurements = Array.from({length: 4}, () => ({rmsDbfs: -12, peakDbfs: -6}));
+    let importedSnapshot = null;`, c);
+  const render = html.slice(html.indexOf("    function renderEngineeringView()"),
+    html.indexOf("    function freshAudio()"));
+  vm.runInContext(render, c);
+  await c.refreshStereoViews();
+  c.renderEngineeringView();
+  const rows = elements["engineering-content"].rows.join("\n");
+  assert.match(rows, /FOH: Stereo analysis is unavailable/);
+  assert.match(rows, /Stream · 4096-frame window/);
+  assert.match(rows, /Comparison/);
+});
+
 test("instrument suggestions remain source-specific and conditional", () => {
   const guidance = html.slice(end, html.indexOf("    function appendAdviceDetails(", end));
   const c = vm.createContext({});
