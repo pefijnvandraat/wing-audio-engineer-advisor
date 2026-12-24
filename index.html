@@ -109,6 +109,11 @@
     .advice-item.high { border-color: var(--red); }
     textarea { width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: #0c141d; color: var(--text); font: inherit; }
     select { min-width: 220px; }
+    body.chat-window > header, body.chat-window > .demo-banner, body.chat-window > nav,
+    body.chat-window > section, body.chat-window > footer,
+    body.chat-window main > :not(.advisor), body.chat-window .advisor > :not(#chat) { display: none !important; }
+    body.chat-window main { display: block; max-width: 850px; margin: auto; }
+    body.chat-window .advisor { border: 0; padding: 0; }
 
     @media (max-width: 1050px) {
       main { grid-template-columns: minmax(220px, .8fr) minmax(300px, 1.4fr); }
@@ -120,6 +125,15 @@
       .advisor { grid-column: auto; }
       .channels { max-height: 34vh; }
       .wide { grid-column: auto; }
+    }
+    @media print {
+      :root { color-scheme: light; --bg: white; --panel: white; --panel-2: white; --text: black; --muted: #333; --border: #777; }
+      header { background: white; }
+      main { display: block; padding: 0; }
+      .panel { margin: 8px 0; break-inside: avoid; }
+      .channels { max-height: none; overflow: visible; }
+      button, .controls, textarea { display: none !important; }
+      .demo-banner { background: white; color: black; border: 2px solid black; }
     }
   </style>
 </head>
@@ -136,6 +150,12 @@
     </div>
   </header>
   <div class="demo-banner" id="demo-banner">DEMO MODE: SIMULATED DATA — NOT FROM A MIXER OR AUDIO DEVICE</div>
+  <nav class="controls" id="view-navigation" aria-label="Engineering views" style="padding: 12px 14px 0">
+    <button data-view="dashboard">Dashboard</button><button data-view="foh">FOH</button>
+    <button data-view="stream">Livestream</button><button data-view="combined">Combined</button>
+    <button data-view="console">Console</button><button id="open-chat" type="button">Chat</button>
+    <span id="chat-window-status" class="status" role="status"></span>
+  </nav>
 
   <main>
     <section class="panel">
@@ -191,7 +211,9 @@
           <button id="monitor-start">Monitor all 40 channels</button>
           <button id="monitor-stop">Stop monitoring</button>
         </div>
-        <p class="status" id="monitor-message">Monitoring is off. Only documented name, fader and mute reads are supported.</p>
+        <p class="status" id="monitor-message">Monitoring is off.</p>
+        <p class="notice">Monitoring reads effective name, fader and mute, main input connection, low-cut switch/frequency, and EQ/dynamics on/off and model. Effective values can reflect linked sources or groups and are not the saved strip controls. The main connection may not be the selected input. No EQ bands or dynamics settings are inferred.</p>
+        <div id="processing-values" class="live-values" aria-live="polite">No monitored processing settings for this channel.</div>
       </div>
     </section>
 
@@ -202,10 +224,36 @@
         <h3>Prioritized observations</h3>
         <div id="advice-feed" aria-live="polite">No live audio is being analyzed.</div>
       </div>
-      <div class="metric" style="margin-top:8px"><h3>FOH / livestream</h3><p class="notice" id="mix-comparison">Assign explicit stereo inputs in Settings to compare measured RMS levels. Mapping and tap points are user-declared.</p></div>
       <div class="metric" style="margin-top:8px">
+        <h3>Tracked live observations</h3>
+        <p class="notice">Live ASIO observations only, never demo data. Status does not prove a diagnosis or resolution; stopped and stale capture do not resolve observations.</p>
+        <div id="tracked-advice">No tracked live observations.</div>
+      </div>
+      <div class="metric" style="margin-top:8px">
+        <h3>Offline WING snapshot</h3>
+        <p class="notice">Saved settings are historical, not live. The imported summary stays in bridge memory until removed or restarted; it is not sent to Copilot. Do not recall it on the mixer.</p>
+        <label for="snapshot-file">Select a .snap file (maximum 1 MiB)</label>
+        <input id="snapshot-file" type="file" accept=".snap">
+        <button id="snapshot-import">Analyze snapshot</button>
+        <button id="snapshot-remove">Remove snapshot</button>
+        <div id="snapshot-summary" class="notice">No snapshot imported.</div>
+        <div class="controls">
+          <label for="snapshot-section">Saved section</label><select id="snapshot-section"></select>
+          <label for="snapshot-entry">Saved item</label><select id="snapshot-entry"></select>
+        </div>
+        <div class="controls">
+          <label for="snapshot-foh">Saved FOH output</label><select id="snapshot-foh"></select>
+          <label for="snapshot-stream">Saved livestream output</label><select id="snapshot-stream"></select>
+        </div>
+        <p id="snapshot-shared" class="notice"></p>
+        <div id="snapshot-details" class="notice"></div>
+        <pre id="snapshot-raw"></pre>
+      </div>
+      <div class="metric" style="margin-top:8px"><h3>FOH / livestream</h3><p class="notice" id="mix-comparison">Assign explicit stereo inputs in Settings to compare measured RMS levels. Mapping and tap points are user-declared.</p><p class="notice" id="stream-loudness">A fresh mapped livestream stereo pair is required for loudness.</p></div>
+      <div id="chat" class="metric" style="margin-top:8px">
         <h3>Optional Copilot Chat</h3>
-        <p class="notice">Optional online service. With consent, your question and cached console settings are sent to the configured model. You can also separately include current, derived ASIO measurements. No raw audio is sent. Each question starts a new conversation.</p>
+        <p class="notice">Optional online service. With consent, your question and settings observed in the active console-monitoring session are sent to the configured model. You can also separately include current, derived ASIO measurements. No raw audio is sent. Each question starts a new conversation.</p>
+        <p id="chat-preferences-status" class="notice" role="status">Loading sharing choices…</p>
         <label class="inline" style="margin:12px 0">
           <input id="chat-consent" type="checkbox">
           I agree to send this question and chat context, including current queried console settings, to the configured model
@@ -215,32 +263,66 @@
           Also send current ASIO input levels and measurement metadata to the model
         </label>
         <label class="field" for="chat-question">Ask about retrieved settings or audio measurements</label>
-        <textarea id="chat-question" rows="3" maxlength="4000" placeholder="Copilot Chat is disabled unless enabled in the bridge configuration." disabled></textarea>
+        <textarea id="chat-question" rows="3" maxlength="4000" placeholder="Checking Copilot Chat availability." disabled></textarea>
         <button id="chat-send" disabled style="margin-top:8px">Send to Copilot</button>
-        <p id="chat-message" class="status" role="status">Copilot Chat is disabled in this build by default.</p>
+        <p id="chat-message" class="status" role="status">Checking Copilot Chat availability.</p>
         <pre id="chat-response" aria-live="polite"></pre>
       </div>
     </aside>
 
     <section class="panel wide">
       <h2>History</h2>
-      <p class="notice">Latest 1,000 observed console changes are saved locally, separately per app port. <a href="/api/report">Download JSON report</a>.</p>
+      <p class="notice">Console changes and up to 360 sampled ASIO measurement snapshots are saved locally, separately per app port. No raw audio or demo data is saved. <a id="download-json" href="/api/report">Download JSON</a> · <a id="download-csv" href="/api/report.csv">Download CSV</a> · <button id="print-report">Print session report</button></p>
+      <p class="notice">The session report includes private imported data. Observations close in time do not establish cause and effect.</p>
+      <div class="controls"><label for="history-range">Show history from</label><select id="history-range"><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60" selected>60 minutes</option></select><button id="history-pause">Pause history display</button></div>
+      <label for="history-input">Graph ASIO input</label><input id="history-input" type="number" min="1" max="48" value="1">
+      <p class="notice">Dots: sampled RMS for the selected ASIO input, displayed from −80 to 0 dBFS (lower values are clipped to the graph edge). Dashed lines: all recorded console changes, not necessarily related to this input. No causal link is implied.</p>
+      <svg id="history-graph" viewBox="0 0 800 200" role="img" aria-label="Sampled audio history and console change times" style="width:100%;height:auto"></svg>
+      <div id="audio-history-status" class="status">No audio history available.</div>
       <div id="history-list" class="status">No changes observed.</div>
+      <h3 style="margin-top:12px">Sampled audio around console changes</h3>
+      <p class="notice">The actual change time is unknown between console reads. Sampled buffers and user-declared mappings cannot prove what caused a difference.</p>
+      <div id="change-comparisons" class="status">No comparisons available.</div>
     </section>
   </main>
+  <section id="engineering-view" class="settings" hidden aria-label="Engineering view">
+    <div class="panel">
+      <h2 id="engineering-title"></h2>
+      <p class="notice">Advisory only. Saved snapshot settings, user-declared mappings and fresh measurements are separate evidence; verify sources and tap points.</p>
+      <div id="engineering-content" class="status"></div>
+    </div>
+  </section>
   <section class="settings" id="settings-view" hidden aria-label="Settings">
     <div class="panel"><h2>Settings</h2><p class="notice">Changes here do not change mixer settings. Monitoring continues while this view is open.</p></div>
+    <div class="panel">
+      <h2>Peak warning thresholds</h2>
+      <p class="notice">Saved locally for this app port and used for both live and simulated advice. Warning must be lower than critical. A near-full-scale sample always receives a high-priority warning.</p>
+      <div class="controls">
+        <div class="field"><label for="peak-warning">Warning (dBFS)</label><input id="peak-warning" type="number" min="-90" max="0" step="0.1" value="-6"></div>
+        <div class="field"><label for="peak-critical">Critical (dBFS)</label><input id="peak-critical" type="number" min="-90" max="0" step="0.1" value="-3"></div>
+        <button id="peak-save">Save thresholds</button>
+      </div>
+      <p class="status" id="peak-message">Loading thresholds…</p>
+    </div>
     <div class="panel" id="mapping-settings">
       <h2>Input mapping and tap point</h2>
-      <p class="notice">Your declarations are not verified against the mixer. Mappings apply only to the named driver and last until the bridge stops.</p>
+      <p class="notice">Your declarations are not verified against the mixer. Mappings apply only to the named driver and are saved locally for this app port.</p>
       <div class="controls" style="margin-top:12px">
         <div class="field"><label for="mapping-input">ASIO input</label><input id="mapping-input" type="number" min="1" max="48" value="1"></div>
         <div class="field"><label for="mapping-role">Role</label><select id="mapping-role"><option>Unassigned</option><option>Channel</option><option>FOH Left</option><option>FOH Right</option><option>Stream Left</option><option>Stream Right</option></select></div>
+        <div class="field"><label for="mapping-instrument">Instrument / source</label><select id="mapping-instrument"><option value="">Not specified</option><option>Kick</option><option>Snare</option><option>Hi-Hat</option><option>Toms</option><option>Overheads</option><option>Bass Guitar</option><option>Electric Guitar</option><option>Acoustic Guitar</option><option>Keyboard</option><option>Piano</option><option>Lead Vocal</option><option>Backing Vocal</option><option>Speech</option><option>Playback</option><option>Ambient Microphone</option><option>Other</option></select></div>
         <div class="field"><label for="mapping-channel">WING channel (optional)</label><input id="mapping-channel" type="number" min="1" max="40"></div>
         <div class="field"><label for="mapping-tap">Tap point</label><input id="mapping-tap" maxlength="80" placeholder="UNKNOWN"></div>
         <button id="mapping-save">Save input mapping</button>
       </div>
       <p id="mapping-message" class="status">No mappings saved.</p>
+      <h3>Livestream short-term loudness range</h3>
+      <p class="notice">Optional, current browser session only. Enter both limits in LUFS; no default is assumed. The 3-second reading is not integrated programme loudness or a compliance measurement.</p>
+      <div class="controls">
+        <div class="field"><label for="stream-target-low">Lower limit (LUFS)</label><input id="stream-target-low" type="number" step="0.1" placeholder="Not set"></div>
+        <div class="field"><label for="stream-target-high">Upper limit (LUFS)</label><input id="stream-target-high" type="number" step="0.1" placeholder="Not set"></div>
+      </div>
+      <p id="stream-target-message" class="status">No loudness range set.</p>
     </div>
   </section>
 
@@ -265,33 +347,562 @@
     let selectedChannel = demoChannels[0];
     let discovered = false;
     let copilotAvailable = false;
+    let chatPending = false;
+    let chatHasResult = false;
+    let chatPreferencesAvailable = false;
+    const chatPreferenceKeys = { consent: "wing-advisor-chat-consent", audio: "wing-advisor-chat-audio-consent" };
+    let chatWindow = null;
     let audioState = null;
     let wasAudioActive = false;
     let mappings = { deviceName: "", mappings: [] };
     let consoleObservations = [];
+    let consoleProcessing = [];
+    let consoleMonitor = null;
+    let streamLoudnessRevision = 0;
+    let comparisonRevision = 0;
+    let stereoViewRevision = 0;
+    let stereoViews = {};
+    let historyViewPaused = false;
+    let historicalChanges = [];
+    let historicalAudio = [];
+    let historyStatus = null;
+    let trackedAdvice = [];
+    let importedSnapshot = null;
+    let snapshotComparisons = [];
+    let engineeringView = "dashboard";
     let liveSpectrum = null;
     let tick = 0;
+    if (new URLSearchParams(location.search).get("view") === "chat") {
+      document.body.classList.add("chat-window");
+      document.title = "WING Advisor - Chat";
+    }
+    document.getElementById("open-chat").addEventListener("click", () => {
+      const notice = document.getElementById("chat-window-status");
+      try {
+        if (!chatWindow || chatWindow.closed) {
+          chatWindow = window.open("", `WingAdvisorChat-${location.port}`, "popup,width=700,height=720,resizable=yes,scrollbars=yes");
+          if (!chatWindow) throw new Error("Chat window blocked. Allow pop-ups for this local address and try again.");
+          if (chatWindow.location.href === "about:blank")
+            chatWindow.location.replace(`${location.origin}/?view=chat#chat`);
+          else if (chatWindow.location.origin !== location.origin ||
+              new URL(chatWindow.location.href).searchParams.get("view") !== "chat")
+            throw new Error("The existing Chat window is not available. Close it and try again.");
+        }
+        chatWindow.focus();
+        notice.textContent = "";
+      } catch (error) {
+        notice.textContent = error.message || "Chat window could not be opened.";
+      }
+    });
     document.getElementById("settings-view").insertBefore(document.getElementById("asio-settings"), document.getElementById("mapping-settings"));
     document.getElementById("settings-view").insertBefore(document.getElementById("console-settings"), document.getElementById("mapping-settings"));
     document.getElementById("open-settings").addEventListener("click", () => {
       document.querySelector("main").hidden = true;
+      document.getElementById("engineering-view").hidden = true;
+      document.getElementById("view-navigation").hidden = true;
       document.getElementById("settings-view").hidden = false;
       document.getElementById("open-settings").hidden = true;
       document.getElementById("close-settings").hidden = false;
     });
     document.getElementById("close-settings").addEventListener("click", () => {
-      document.querySelector("main").hidden = false;
+      document.querySelector("main").hidden = engineeringView !== "dashboard";
+      document.getElementById("engineering-view").hidden = engineeringView === "dashboard";
+      document.getElementById("view-navigation").hidden = false;
       document.getElementById("settings-view").hidden = true;
       document.getElementById("open-settings").hidden = false;
       document.getElementById("close-settings").hidden = true;
     });
+    document.getElementById("view-navigation").addEventListener("click", event => {
+      const view = event.target.closest("button")?.dataset.view;
+      if (!view) return;
+      engineeringView = view;
+      document.querySelector("main").hidden = view !== "dashboard";
+      document.getElementById("engineering-view").hidden = view === "dashboard";
+      renderEngineeringView();
+    });
+
+    function renderEngineeringView() {
+      if (engineeringView === "dashboard") return;
+      const title = document.getElementById("engineering-title");
+      const output = document.getElementById("engineering-content");
+      const names = { foh: "FOH", stream: "Livestream", combined: "Combined mix", console: "Console" };
+      title.textContent = names[engineeringView];
+      output.replaceChildren();
+      const row = value => { const p = document.createElement("p"); p.textContent = value; output.append(p); };
+      if (engineeringView === "console") {
+        row(document.getElementById("monitor-message").textContent);
+        row(document.getElementById("processing-values").textContent);
+        row(importedSnapshot ? document.getElementById("snapshot-summary").textContent : "No offline snapshot loaded.");
+        row("Effective name, mute and fader may reflect linked sources or groups. Verify on the console.");
+        return;
+      }
+      const deviceMatches = audioState && mappings.deviceName === audioState.deviceName;
+      const captured = Date.parse(audioState?.updatedAt), mapped = Date.parse(mappings.updatedAt);
+      const validMappingTime = Number.isFinite(captured) && Number.isFinite(mapped) && mapped <= captured;
+      const pairs = engineeringView === "combined" ? ["FOH", "Stream"] : [engineeringView === "foh" ? "FOH" : "Stream"];
+      for (const pair of pairs) {
+        const left = deviceMatches ? mappings.mappings.find(item => item.role === `${pair} Left`) : null;
+        const right = deviceMatches ? mappings.mappings.find(item => item.role === `${pair} Right`) : null;
+        if (!freshAudio() || !validMappingTime || !left || !right || left.input === right.input ||
+            !audioState.measurements[left.input - 1] || !audioState.measurements[right.input - 1]) {
+          row(`${pair}: no fresh stereo measurement with a complete, current user-declared mapping.`);
+          continue;
+        }
+        const a = audioState.measurements[left.input - 1], b = audioState.measurements[right.input - 1];
+        const leftRms = typeof a.rmsDbfs === "number" ? a.rmsDbfs : NaN;
+        const rightRms = typeof b.rmsDbfs === "number" ? b.rmsDbfs : NaN;
+        row(`${pair} · ASIO inputs ${left.input}/${right.input} (user-declared; tap ${left.tapPoint || "UNKNOWN"} / ${right.tapPoint || "UNKNOWN"}). Latest sampled RMS: ${db(a.rmsDbfs)} / ${db(b.rmsDbfs)} dBFS; peak: ${db(a.peakDbfs)} / ${db(b.peakDbfs)} dBFS.`);
+        if (Number.isFinite(leftRms) && Number.isFinite(rightRms) && Math.abs(leftRms - rightRms) >= 3)
+          row("Left/right levels differ by at least 3 dB in this buffer. Check the source, pan and tap points; this can be intentional.");
+        if ([a.peakDbfs, b.peakDbfs].some(value => Number.isFinite(value) && value >= -3))
+          row("A sampled peak is within 3 dB of full scale. Check headroom and the mapped signal path before adjusting anything.");
+        const stereo = stereoViews[pair];
+        const stereoAge = stereo ? Date.now() - Date.parse(stereo.snapshot.capturedAt) : NaN;
+        if (stereo?.error) row(`${pair}: ${stereo.error}`);
+        else if (stereo && stereo.captureId === audioState.captureId &&
+            stereo.epoch === audioState.continuityEpoch && stereo.mappingRevision === mappings.revision &&
+            stereo.snapshot.leftInput === left.input && stereo.snapshot.rightInput === right.input &&
+            Number.isFinite(stereoAge) && stereoAge >= 0 && stereoAge <= 2000)
+          for (const text of describeStereo(stereo.snapshot.measurement)) row(`${pair} · ${text}`);
+        else row(`${pair}: waiting for a fresh stereo analysis window.`);
+      }
+      if (engineeringView === "stream" || engineeringView === "combined") row(document.getElementById("stream-loudness").textContent);
+      if (engineeringView === "combined") row(document.getElementById("mix-comparison").textContent);
+      if (importedSnapshot) row(`Historical snapshot only: ${document.getElementById("snapshot-shared").textContent}`);
+      row("Confidence: provisional until mappings and hardware are verified. Changes are suggestions to investigate, never automatic.");
+    }
 
     function freshAudio() {
-      return audioState?.active === true && !audioState.lastError &&
-        audioState.measurements.length > 0 && Date.now() - new Date(audioState.updatedAt).getTime() < 2000;
+      const age = audioState ? Date.now() - new Date(audioState.updatedAt).getTime() : NaN;
+      return audioState?.active === true && !audioState.lastError && !audioState.continuityPending &&
+        audioState.measurements.length > 0 && age >= 0 && age <= 2000;
+    }
+
+    function mappingCovers(observedAt) {
+      const observed = Date.parse(observedAt), updated = Date.parse(mappings.updatedAt);
+      return !!audioState && mappings.deviceName === audioState.deviceName &&
+        Number.isFinite(observed) && Number.isFinite(updated) && updated <= observed;
+    }
+
+    function describeStereo(measurement) {
+      if (!measurement || typeof measurement !== "object") return ["Stereo analysis unavailable: invalid values."];
+      const { leftRms, rightRms, leftPeak, rightPeak, midRms, sideRms, correlation } = measurement;
+      if (![leftRms, rightRms, leftPeak, rightPeak, midRms, sideRms].every(value =>
+          Number.isFinite(value) && value >= 0)) return ["Stereo analysis unavailable: invalid values."];
+      const level = value => value > 0 ? `${(20 * Math.log10(value)).toFixed(1)} dBFS` : "silence";
+      const reference = Math.sqrt((leftRms ** 2 + rightRms ** 2) / 2);
+      const monoChange = reference > 0 && midRms > 0 ? 20 * Math.log10(midRms / reference) : null;
+      const rows = [
+        `4096-frame window: sample peaks L/R ${level(leftPeak)} / ${level(rightPeak)}; RMS L/R ${level(leftRms)} / ${level(rightRms)}.`,
+        `Mid (mono sum) ${level(midRms)}; side ${level(sideRms)}; correlation ${Number.isFinite(correlation) ? correlation.toFixed(2) : "undefined"}.`
+      ];
+      if (reference > 0 && 20 * Math.log10(reference) > -60) {
+        if (leftRms === 0 || rightRms === 0)
+          rows.push("One side is silent in this window. Check the source, routing, and declared mapping; this can be intentional.");
+        else if (Math.abs(20 * Math.log10(leftRms / rightRms)) >= 3)
+          rows.push("Left/right RMS differs by at least 3 dB in this window. Listen and check pan, sources, and tap points.");
+        if (midRms === 0 || monoChange <= -6 || Number.isFinite(correlation) && correlation < -0.3)
+          rows.push("Possible mono cancellation in this window. Listen in mono and verify polarity and routing before making changes; stereo content can be intentional.");
+      }
+      rows.push("Short-window observation only; mapped inputs and tap points are user-declared, and sample peaks are not true peaks.");
+      return rows;
+    }
+
+    async function refreshStereoViews() {
+      const revision = ++stereoViewRevision;
+      if (!["foh", "stream", "combined"].includes(engineeringView) || !freshAudio() ||
+          !audioState.captureId || !mappingCovers(audioState.updatedAt)) {
+        stereoViews = {};
+        return;
+      }
+      const captureId = audioState.captureId, epoch = audioState.continuityEpoch;
+      const mappingRevision = mappings.revision, device = audioState.deviceName;
+      const requested = engineeringView === "combined" ? ["FOH", "Stream"] :
+        [engineeringView === "foh" ? "FOH" : "Stream"];
+      const results = await Promise.all(requested.map(async pair => {
+        const left = mappings.mappings.find(item => item.role === `${pair} Left`)?.input;
+        const right = mappings.mappings.find(item => item.role === `${pair} Right`)?.input;
+        if (!left || !right || left === right || left > audioState.inputChannels || right > audioState.inputChannels) return [pair, null];
+        try {
+          const response = await fetch(`/api/audio/stereo?left=${left}&right=${right}`, { cache: "no-store" });
+          if (!response.ok) return [pair, { error: "Stereo analysis is unavailable; check capture and mapping." }];
+          const snapshot = await response.json();
+          const age = Date.now() - Date.parse(snapshot.capturedAt);
+          if (!freshAudio() || audioState.captureId !== captureId || audioState.continuityEpoch !== epoch ||
+              audioState.deviceName !== device || mappings.revision !== mappingRevision || !mappingCovers(snapshot.capturedAt) ||
+              snapshot.leftInput !== left || snapshot.rightInput !== right || snapshot.sampleRate !== audioState.sampleRate ||
+              !Number.isFinite(age) || age < 0 || age > 2000) return [pair, null];
+          return [pair, { snapshot, captureId, epoch, mappingRevision }];
+        } catch { return [pair, { error: "Stereo analysis could not be read from the local bridge." }]; }
+      }));
+      if (revision === stereoViewRevision) stereoViews = Object.fromEntries(results);
+    }
+
+    function instrumentGuidance(instrument, kind) {
+      if (kind === "LOW_FREQUENCY" && ["Lead Vocal", "Backing Vocal", "Speech"].includes(instrument))
+        return " For voice, listen for plosives or handling noise; compare the sound before choosing a gentle high-pass setting.";
+      if (kind === "LOW_FREQUENCY" && ["Kick", "Bass Guitar"].includes(instrument))
+        return " Low-frequency energy may be essential to kick or bass; listen in the mix before considering filtering.";
+      if (kind === "LOW_FREQUENCY" && ["Acoustic Guitar", "Overheads", "Ambient Microphone"].includes(instrument))
+        return " Listen for unwanted rumble and check microphone placement before considering filtering; low-frequency sound may be intentional.";
+      if (kind === "LOW_CREST" && ["Lead Vocal", "Backing Vocal", "Speech"].includes(instrument))
+        return " Listen for natural sustain and check microphone technique and dynamics processing; the measurement alone does not establish compression.";
+      if (kind === "LOW_CREST" && ["Kick", "Snare", "Toms", "Bass Guitar"].includes(instrument))
+        return " Compare transient definition with the source in the mix; sustained notes and processing can both reduce crest factor.";
+      if (kind === "SPECTRAL_OVERLAP" && ["Kick", "Bass Guitar"].includes(instrument))
+        return " If kick and bass compete, listen to them together at performance level before considering arrangement or complementary EQ.";
+      if (kind === "POSSIBLE_FEEDBACK_GROWTH" && ["Lead Vocal", "Backing Vocal", "Speech", "Ambient Microphone"].includes(instrument))
+        return " Check microphone-to-monitor placement and listen carefully; the signal could also be musical.";
+      return "";
+    }
+
+    function appendAdviceDetails(container, advice) {
+      for (const [label, value] of [["Evidence", advice.evidence], ["Interpretation", advice.interpretation],
+        ["Suggested action", advice.suggestedAction], ["Confidence", advice.confidence], ["Verify", advice.verification]]) {
+        if (!value) continue;
+        const row = document.createElement("div");
+        row.textContent = `${label}: ${value}`;
+        container.append(row);
+      }
+    }
+
+    async function refreshSnapshot() {
+        const response = await fetch("/api/snapshot", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read the snapshot summary.");
+        const result = await response.json();
+        importedSnapshot = result.snapshot;
+        snapshotComparisons = result.comparisons;
+        renderSnapshot();
+      }
+
+      function setSnapshotOptions(select, options, preferred) {
+        const previous = select.value;
+        select.replaceChildren();
+        for (const [value, label] of options) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = label;
+          select.append(option);
+        }
+        select.value = options.some(item => item[0] === previous) ? previous :
+          options.some(item => item[0] === preferred) ? preferred : options[0]?.[0] ?? "";
+      }
+
+      function renderSnapshot() {
+        const output = document.getElementById("snapshot-summary");
+        const details = document.getElementById("snapshot-details");
+        const section = document.getElementById("snapshot-section");
+        const entry = document.getElementById("snapshot-entry");
+        const foh = document.getElementById("snapshot-foh");
+        const stream = document.getElementById("snapshot-stream");
+        const shared = document.getElementById("snapshot-shared");
+        const raw = document.getElementById("snapshot-raw");
+        details.replaceChildren();
+        if (!importedSnapshot) {
+          output.textContent = "No snapshot imported.";
+          for (const select of [section, entry, foh, stream]) select.replaceChildren();
+          shared.textContent = "";
+          raw.textContent = "";
+          updateReportLinks();
+          return;
+        }
+        const item = importedSnapshot;
+        output.textContent = `Imported ${item.format}; creator firmware ${item.creatorFirmware || "UNKNOWN"} (historical). ${item.channels.length} input channels. Saved USB mode ${item.usbMode || "UNKNOWN"}; ${item.assignedUsbOutputs} assigned of ${item.usbOutputs.length} listed USB output slots, ${item.unknownUsbOutputs} unknown. Saved sample rate ${item.savedSampleRate ?? "UNKNOWN"} Hz, not a live measurement.`;
+        const main3 = item.mainOutputs.find(main => main.number === 3);
+        if (main3?.name) output.textContent += ` Saved Main 3 name: ${main3.name}; this does not establish a USB route.`;
+        const assigned = item.usbOutputs.filter(slot => slot.group && slot.group !== "OFF" && slot.input !== null);
+        if (assigned.length) {
+          const row = document.createElement("p");
+          row.textContent = "Saved USB output identifiers: " + assigned.map(slot =>
+            `slot ${slot.slot}: ${slot.group} ${slot.input}`).join("; ") + ". These are saved raw identifiers, not verified live sources.";
+          details.append(row);
+        }
+        if (item.usbMode === "2/2") {
+          const note = document.createElement("p");
+          note.textContent = "This saved USB mode indicates a two-feed constraint if it still applies. Independent advice for every mixer channel requires separately verified individual USB feeds; saved slots do not prove the live route.";
+          details.append(note);
+        }
+        const data = item.rawDocument?.ae_data ?? {};
+        const sections = Object.entries(data).filter(([, value]) => value && typeof value === "object" && !Array.isArray(value));
+        setSnapshotOptions(section, sections.map(([key]) => [key, key]), "ch");
+        const currentSection = data[section.value];
+        const entries = currentSection && typeof currentSection === "object" ? Object.keys(currentSection) : [];
+        setSnapshotOptions(entry, entries.map(key => [key, key]), "1");
+        const outputs = [];
+        for (const [kind, label] of [["main", "Main"], ["bus", "Bus"]]) {
+          const candidates = data[kind];
+          if (!candidates || typeof candidates !== "object" || Array.isArray(candidates)) continue;
+          for (const [number, value] of Object.entries(candidates))
+            if (/^[1-9]\d*$/.test(number) && value && typeof value === "object" && !Array.isArray(value))
+              outputs.push([`${kind}.${number}`, `${label} ${number}${typeof value.name === "string" && value.name ? ` · ${value.name}` : ""}`]);
+        }
+        setSnapshotOptions(foh, outputs, "main.1");
+        setSnapshotOptions(stream, outputs, "main.3");
+        updateReportLinks();
+        const sendFlag = (channel, selected) => {
+          const [kind, number] = selected.split(".");
+          const value = kind === "main" ? channel?.main?.[number]?.on : channel?.send?.[number]?.on;
+          return value === true ? true : value === false ? false : null;
+        };
+        let evaluated = 0, both = 0;
+        for (const channel of Object.values(data.ch ?? {})) {
+          const left = sendFlag(channel, foh.value), right = sendFlag(channel, stream.value);
+          if (left !== null && right !== null) { evaluated++; if (left && right) both++; }
+        }
+        shared.textContent = foh.value && stream.value
+          ? `${both} of ${evaluated} saved input records have both selected send flags enabled. Missing or unknown switches are excluded. This does not establish a complete or current signal path.${foh.value === stream.value ? " Both selections are the same output, not independent feeds." : ""}`
+          : "Saved output selections are unavailable.";
+        raw.textContent = entries.length ? `Saved raw data — ${section.value} / ${entry.value}; no units or model compatibility inferred:\n${JSON.stringify(currentSection[entry.value], null, 2)}` : "No saved items in this section.";
+        const selected = section.value === "ch" ? item.channels.find(channel => channel.channel === Number(entry.value)) : null;
+        if (selected) {
+          const row = document.createElement("p");
+          row.textContent = `Saved input ${selected.channel}: ` + Object.entries(selected.fields)
+            .map(([key, value]) => `${key}=${value === null ? "NULL" : String(value)}`).join("; ") +
+            ". Raw snapshot values; units are not inferred.";
+          details.append(row);
+        }
+        const comparisons = selected ? snapshotComparisons.filter(comparison => comparison.channel === selected.channel) : [];
+        const text = document.createElement("p");
+        text.textContent = comparisons.length ? "Same-field comparison: " + comparisons.map(comparison =>
+          `${comparison.field}: ${comparison.status}`).join("; ") + ". Hardware unverified." :
+          selected ? "No supported same-field comparisons for this input." : "";
+        details.append(text);
+      }
+
+      function updateReportLinks() {
+        const foh = document.getElementById("snapshot-foh").value;
+        const stream = document.getElementById("snapshot-stream").value;
+        const query = importedSnapshot && foh && stream ? `?${new URLSearchParams({ foh, stream })}` : "";
+        document.getElementById("download-json").href = `/api/report${query}`;
+        document.getElementById("download-csv").href = `/api/report.csv${query}`;
+      }
+
+      for (const id of ["snapshot-entry", "snapshot-foh", "snapshot-stream"])
+        document.getElementById(id).addEventListener("change", renderSnapshot);
+      document.getElementById("snapshot-section").addEventListener("change", () => {
+        document.getElementById("snapshot-entry").replaceChildren();
+        renderSnapshot();
+      });
+      document.getElementById("snapshot-import").addEventListener("click", async () => {
+        const output = document.getElementById("snapshot-summary");
+        const file = document.getElementById("snapshot-file").files[0];
+        try {
+          if (!file || !file.name.toLowerCase().endsWith(".snap")) throw new Error("Select a .snap file.");
+          if (file.size === 0 || file.size > 1048576) throw new Error("Snapshot must be nonempty and no larger than 1 MiB.");
+          const response = await fetch("/api/snapshot", { method: "POST", headers: { "Content-Type": "application/octet-stream" },
+            body: await file.arrayBuffer() });
+          if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            throw new Error(result.error || `Snapshot import failed (${response.status}).`);
+          }
+          await refreshSnapshot();
+        } catch (error) { output.textContent = error.message; }
+      });
+      document.getElementById("snapshot-remove").addEventListener("click", async () => {
+        const response = await fetch("/api/snapshot", { method: "DELETE" });
+        if (!response.ok) {
+          document.getElementById("snapshot-summary").textContent = "Could not remove snapshot.";
+          return;
+        }
+        document.getElementById("snapshot-file").value = "";
+        await refreshSnapshot();
+      });
+
+    document.getElementById("print-report").addEventListener("click", async () => {
+      const reportWindow = window.open("", "_blank");
+      if (!reportWindow) { document.getElementById("audio-history-status").textContent = "Allow pop-ups to open the session report."; return; }
+      reportWindow.document.title = "WING Advisor session report";
+      const status = reportWindow.document.createElement("p");
+      status.textContent = "Preparing session report...";
+      reportWindow.document.body.append(status);
+      try {
+        const response = await fetch(document.getElementById("download-json").href, { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read the session report.");
+        const report = await response.json();
+        status.textContent = `WING Advisor session report — ${report.generatedAt}. ${report.notice} Imported snapshot values are historical; hardware is unverified.`;
+        for (const [label, value] of [
+          ["Capture and freshness", { audio: report.audio, freshness: report.audioFreshness, streamLoudness: report.streamLoudness, notice: report.streamLoudnessNotice }],
+          ["User-declared mappings", report.mappings], ["Console observations", report.observations],
+          ["Console processing", report.processing], ["Console changes", report.changes],
+          ["Sampled audio history", report.audioHistory], ["Audio change comparisons", report.audioChangeComparisons],
+          ["Tracked advice", report.trackedAdvice], ["Offline imported snapshot", report.importedSnapshot],
+          ["Selected saved output pair", report.snapshotOutputPair],
+          ["Snapshot versus fresh console comparisons", report.snapshotComparisons]]) {
+          const heading = reportWindow.document.createElement("h2");
+          heading.textContent = label;
+          const pre = reportWindow.document.createElement("pre");
+          pre.style.whiteSpace = "pre-wrap";
+          pre.style.overflowWrap = "anywhere";
+          pre.textContent = JSON.stringify(value, null, 2);
+          reportWindow.document.body.append(heading, pre);
+        }
+        reportWindow.print();
+      } catch (error) { status.textContent = error.message; }
+    });
+    async function refreshAdvisorSettings() {
+      const response = await fetch("/api/advisor/settings", { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not read advisor settings.");
+      const settings = await response.json();
+      document.getElementById("peak-warning").value = settings.peakThresholds.warningDbfs;
+      document.getElementById("peak-critical").value = settings.peakThresholds.criticalDbfs;
+      document.getElementById("peak-message").textContent = "Saved locally.";
+    }
+    document.getElementById("peak-save").addEventListener("click", async () => {
+      const output = document.getElementById("peak-message");
+      try {
+        const warning = document.getElementById("peak-warning").valueAsNumber;
+        const critical = document.getElementById("peak-critical").valueAsNumber;
+        if (!Number.isFinite(warning) || !Number.isFinite(critical)) throw new Error("Enter both threshold values.");
+        const response = await fetch("/api/advisor/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ peakThresholds: { warningDbfs: warning, criticalDbfs: critical } }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || result.detail || "Could not save thresholds.");
+        await refreshAdvisorSettings();
+      } catch (error) { output.textContent = error.message; }
+    });
+    refreshAdvisorSettings().catch(error => { document.getElementById("peak-message").textContent = error.message; });
+    document.getElementById("history-range").addEventListener("change", () => { renderHistory(); refreshChangeComparisons(); });
+    document.getElementById("history-input").addEventListener("change", renderHistory);
+    document.getElementById("history-pause").addEventListener("click", () => {
+      historyViewPaused = !historyViewPaused;
+      document.getElementById("history-pause").textContent = historyViewPaused ? "Resume history display" : "Pause history display";
+      if (!historyViewPaused) { renderHistory(); refreshChangeComparisons(); }
+    });
+
+    function renderHistory() {
+      if (historyViewPaused) return;
+      const now = Date.now(), since = now - Number(document.getElementById("history-range").value) * 60000;
+      const inRange = value => { const time = Date.parse(value); return Number.isFinite(time) && time >= since && time <= now; };
+      const samples = historicalAudio.filter(item => inRange(item.observedAt));
+      const graph = document.getElementById("history-graph");
+      graph.replaceChildren();
+      const svgNode = (tag, attributes, title) => {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value));
+        if (title) { const label = document.createElementNS("http://www.w3.org/2000/svg", "title"); label.textContent = title; node.append(label); }
+        graph.append(node);
+      };
+      svgNode("line", { x1: 45, y1: 180, x2: 790, y2: 180, stroke: "currentColor" });
+      svgNode("line", { x1: 45, y1: 10, x2: 45, y2: 180, stroke: "currentColor" });
+      const x = time => 45 + 745 * (Date.parse(time) - since) / (now - since);
+      for (const change of historicalChanges.filter(item => inRange(item.observedAt)))
+        svgNode("line", { x1: x(change.observedAt), x2: x(change.observedAt), y1: 10, y2: 180, stroke: "#d99b18", "stroke-dasharray": "3 4" },
+          `${new Date(change.observedAt).toLocaleString()} · channel ${change.channel} · ${change.field}`);
+      const input = Number(document.getElementById("history-input").value);
+      for (const sample of samples) {
+        const measurement = sample.inputs.find(item => item.input === input);
+        if (typeof measurement?.rmsDbfs !== "number" || !Number.isFinite(measurement.rmsDbfs)) continue;
+        const y = 10 + 170 * Math.min(1, Math.max(0, -measurement.rmsDbfs / 80));
+        svgNode("circle", { cx: x(sample.observedAt), cy: y, r: 3, fill: "#2188ff" },
+          `${new Date(sample.observedAt).toLocaleString()} · ${measurement.rmsDbfs.toFixed(1)} dBFS`);
+      }
+      for (const [text, y] of [["0", 14], ["−80", 180]]) {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        node.setAttribute("x", "2"); node.setAttribute("y", String(y)); node.setAttribute("fill", "currentColor");
+        node.textContent = text; graph.append(node);
+      }
+      const events = historicalChanges.filter(item => inRange(item.observedAt)).map(item => ({
+        at: item.observedAt, text: `Console ${item.ipAddress}, channel ${item.channel} · ${item.field}: ${item.before} → ${item.after} (queried, hardware unverified)`
+      }));
+      events.push(...samples.map(item => ({
+        at: item.observedAt, text: `ASIO sampled buffer · ${item.inputs.length} inputs · ${item.overruns} overruns`
+      })));
+      for (const item of trackedAdvice) for (const transition of item.transitions.filter(entry => inRange(entry.at)))
+        events.push({ at: transition.at, text: `ASIO input ${item.input} · ${item.kind}: ${transition.status} (${transition.reason})` });
+      events.sort((left, right) => Date.parse(right.at) - Date.parse(left.at));
+      const output = document.getElementById("audio-history-status");
+      output.textContent = historyStatus?.lastError
+        ? `Audio history save error: ${historyStatus.lastError}`
+        : `${samples.length} sampled ASIO buffers in this range. Buffer snapshots are not continuous loudness; simulated data is not saved.`;
+      const list = document.getElementById("history-list");
+      list.replaceChildren();
+      if (!events.length) list.textContent = "No recorded observations in this range.";
+      for (const event of events.slice(0, 50)) {
+        const row = document.createElement("div");
+        row.textContent = `${new Date(event.at).toLocaleString()} · ${event.text}`;
+        list.append(row);
+      }
+      if (events.length > 50) {
+        const row = document.createElement("div");
+        row.textContent = `Showing 50 of ${events.length} entries; download JSON or CSV for the retained data.`;
+        list.append(row);
+      }
+    }
+
+    async function refreshAdviceHistory() {
+      const output = document.getElementById("tracked-advice");
+      try {
+        const response = await fetch("/api/advice/history", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read tracked observations.");
+        const result = await response.json();
+        trackedAdvice = result.entries;
+        output.replaceChildren();
+        if (result.status.lastError) {
+          const warning = document.createElement("div");
+          warning.textContent = `Advice history save error: ${result.status.lastError}`;
+          warning.className = "error";
+          output.append(warning);
+        }
+        if (!trackedAdvice.length) output.append("No tracked live observations.");
+        for (const advice of trackedAdvice.slice(0, 20)) {
+          const item = document.createElement("div");
+          item.className = `advice-item ${advice.severity === "HIGH" ? "high" : ""}`;
+          const current = freshAudio() && advice.captureId === audioState.captureId &&
+            Date.now() - Date.parse(advice.lastSeenAt) >= 0 && Date.now() - Date.parse(advice.lastSeenAt) <= 2500;
+          const text = document.createElement("div");
+          text.textContent = `${advice.status} · ${current ? "RECENT ASIO" : "HISTORICAL / NOT CURRENT"} · input ${advice.input} · ${advice.severity} · last seen ${new Date(advice.lastSeenAt).toLocaleString()} — ${advice.message}`;
+          item.append(text);
+          if (advice.status !== "RESOLVED") {
+            for (const [status, label] of [["ACKNOWLEDGED", "Acknowledge"], ["MONITORING", "Monitor"], ["RESOLVED", "Mark resolved"]]) {
+              const button = document.createElement("button");
+              button.textContent = label;
+              button.disabled = advice.status === status;
+              button.addEventListener("click", async () => {
+                button.disabled = true;
+                try {
+                  const response = await fetch(`/api/advice/${advice.id}/status`, {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status })
+                  });
+                  const result = await response.json();
+                  if (!response.ok) throw new Error(result.error || result.detail || "Could not save status.");
+                  await refreshAdviceHistory();
+                } catch (error) {
+                  button.disabled = false;
+                  output.prepend(document.createTextNode(`Status error: ${error.message}`));
+                }
+              });
+              item.append(button);
+            }
+          }
+          output.append(item);
+        }
+        renderHistory();
+      } catch (error) { output.textContent = error.message; }
+    }
+
+    async function refreshChangeComparisons() {
+      if (historyViewPaused) return;
+      const output = document.getElementById("change-comparisons");
+      try {
+        const response = await fetch("/api/change-comparisons", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read comparisons.");
+        const comparisons = await response.json();
+        if (historyViewPaused) return;
+        const cutoff = Date.now() - Number(document.getElementById("history-range").value) * 60000;
+        const recent = comparisons.filter(item => Date.parse(item.change.observedAt) >= cutoff);
+        output.replaceChildren();
+        if (!recent.length) output.textContent = "No comparisons available in this range.";
+        for (const item of recent.slice(0, 20)) {
+          const row = document.createElement("div");
+          const delta = item.rmsDifferenceDb === null ? "RMS difference unavailable" : `sample RMS difference ${item.rmsDifferenceDb.toFixed(1)} dB`;
+          row.textContent = `${new Date(item.change.observedAt).toLocaleString()} · channel ${item.change.channel} · ${item.change.field} · ${item.status}${item.input ? ` · ASIO input ${item.input} · ${delta}` : ""}.`;
+          output.append(row);
+        }
+      } catch (error) { if (!historyViewPaused) output.textContent = error.message; }
     }
 
     function db(value) {
+      if (value === null || value === undefined) return "—";
       const number = Number(value);
       return Number.isFinite(number) ? number.toFixed(1) : "−∞";
     }
@@ -348,7 +959,7 @@
       const measurement = audioState.measurements[selectedChannel.number - 1];
       if (!measurement) return;
       selectedTitle.textContent = `${String(selectedChannel.number).padStart(2, "0")} · ASIO In ${String(selectedChannel.number).padStart(2, "0")}`;
-      const mapping = mappings.deviceName === audioState.deviceName ? mappings.mappings.find(item => item.input === selectedChannel.number) : null;
+      const mapping = mappingCovers(audioState.updatedAt) ? mappings.mappings.find(item => item.input === selectedChannel.number) : null;
       document.getElementById("tap-point").textContent = `Tap point: ${mapping?.tapPoint || "UNKNOWN"} (user-declared)`;
       document.getElementById("selected-source").textContent = `ASIO input samples · ${mapping?.consoleChannel ? `WING channel ${mapping.consoleChannel} (user-declared)` : "WING mapping UNKNOWN"}`;
       document.getElementById("peak").textContent = freshAudio() ? `${db(measurement.peakDbfs)} dBFS` : "—";
@@ -422,8 +1033,11 @@
       const feed = document.getElementById("advice-feed");
       feed.replaceChildren();
       if (!freshAudio()) {
+        streamLoudnessRevision++;
+        comparisonRevision++;
         liveSpectrum = null;
         document.getElementById("mix-comparison").textContent = "Fresh ASIO data and user-declared FOH / Stream mappings are required.";
+        document.getElementById("stream-loudness").textContent = "Fresh ASIO data and a user-declared livestream stereo mapping are required.";
         if (!audioState || audioState.active || audioState.lastError) {
           feed.textContent = "Audio is stale or unavailable; no live or simulated advice is shown.";
           return;
@@ -441,6 +1055,7 @@
             const item = document.createElement("div");
             item.className = `advice-item ${advice.severity === "HIGH" ? "high" : ""}`;
             item.textContent = `SIMULATED · ${advice.severity} · input ${advice.input} · ${new Date(advice.observedAt).toLocaleTimeString()} — ${advice.message}`;
+            appendAdviceDetails(item, advice);
             feed.append(item);
           }
         } catch (error) {
@@ -464,17 +1079,43 @@
         if (advice.source.includes("FFT") && Date.now() - new Date(advice.observedAt).getTime() > 2500) continue;
         const item = document.createElement("div");
         item.className = `advice-item ${advice.severity === "HIGH" ? "high" : ""}`;
-        const mapping = mappings.deviceName === audioState.deviceName ? mappings.mappings.find(entry => entry.input === advice.input) : null;
+        const mapping = mappingCovers(advice.observedAt) ? mappings.mappings.find(entry => entry.input === advice.input) : null;
         const ip = document.getElementById("wing-ip").value.trim();
-        const observation = mapping?.consoleChannel ? consoleObservations.find(entry =>
+        const observation = mapping?.consoleChannel && consoleMonitor?.active && !consoleMonitor.lastError &&
+          Number.isFinite(Date.parse(consoleMonitor.startedAt)) &&
+          consoleMonitor.ipAddress === ip && consoleMonitor.channels.includes(mapping.consoleChannel) ? consoleObservations.find(entry =>
           entry.ipAddress === ip && entry.snapshot.channel === mapping.consoleChannel &&
           entry.snapshot.muteRetrievedAt &&
+          new Date(entry.snapshot.muteRetrievedAt).getTime() >= new Date(consoleMonitor.startedAt).getTime() &&
           Date.now() - new Date(entry.snapshot.muteRetrievedAt).getTime() >= 0 &&
           Date.now() - new Date(entry.snapshot.muteRetrievedAt).getTime() <= 30000) : null;
+        const processing = mapping?.consoleChannel && consoleMonitor?.active && !consoleMonitor.lastError &&
+          consoleMonitor.ipAddress === ip && consoleMonitor.channels.includes(mapping.consoleChannel)
+          ? consoleProcessing.find(entry => entry.ipAddress === ip && entry.snapshot.channel === mapping.consoleChannel)?.snapshot : null;
+        const recent = field => {
+          const observed = new Date(field?.retrievedAt).getTime();
+          const started = new Date(consoleMonitor?.startedAt).getTime();
+          const age = Date.now() - observed;
+          return Number.isFinite(age) && Number.isFinite(started) && observed >= started && age >= 0 && age <= 30000;
+        };
+        const eqContext = processing && recent(processing.eqEnabled) && recent(processing.eqModel)
+          ? ` EQ was last read ${processing.eqEnabled.value ? "on" : "off"} (${processing.eqModel.value}).` : "";
+        const dynamicsContext = processing && recent(processing.dynamicsEnabled) && recent(processing.dynamicsModel)
+          ? ` Dynamics was last read ${processing.dynamicsEnabled.value ? "on" : "off"} (${processing.dynamicsModel.value}).` : "";
+        const lowCutContext = processing && recent(processing.lowCutEnabled) && recent(processing.lowCutFrequencyHz)
+          ? ` Low cut was last read ${processing.lowCutEnabled.value ? `on at ${processing.lowCutFrequencyHz.value} Hz` : "off"}.` : "";
+        const lowCutAdvice = advice.kind === "LOW_FREQUENCY" && lowCutContext && !processing.lowCutEnabled.value
+          ? " If the low-frequency energy is unwanted, consider an appropriate high-pass filter only after verifying the source, mapping and tap point." : "";
+        const saved = mapping?.consoleChannel
+          ? importedSnapshot?.channels.find(entry => entry.channel === mapping.consoleChannel) : null;
+        const snapshotContext = saved
+          ? ` Historical snapshot for user-mapped channel ${saved.channel}: EQ ${String(saved.fields["eq.on"] ?? "UNKNOWN")}, dynamics ${String(saved.fields["dyn.on"] ?? "UNKNOWN")}; not verified current.`
+          : "";
         const context = mapping
-          ? ` Role: ${mapping.role}; tap: ${mapping.tapPoint || "UNKNOWN"}; mapping user-declared, unverified.${observation?.snapshot.muted ? " The mapped WING channel was last read as muted; verify the mapping and tap point." : ""}`
+          ? ` Role: ${mapping.role}${mapping.instrumentRole ? `; instrument: ${mapping.instrumentRole}` : ""}; tap: ${mapping.tapPoint || "UNKNOWN"}; mapping user-declared, unverified.${instrumentGuidance(mapping.instrumentRole, advice.kind)}${observation?.snapshot.muted ? " The mapped WING channel was last read as effectively muted; verify the mapping and tap point." : ""}${eqContext}${dynamicsContext}${lowCutContext}${lowCutAdvice}${eqContext || dynamicsContext || lowCutContext ? " Console readings are hardware-unverified." : ""}${snapshotContext}`
           : " WING mapping and tap point are unknown.";
         item.textContent = `${advice.severity} · ASIO input ${advice.input} · ${advice.source} · ${new Date(advice.observedAt).toLocaleTimeString()} — ${advice.message}${context}`;
+        appendAdviceDetails(item, advice);
         feed.append(item);
       }
       try {
@@ -482,18 +1123,90 @@
         liveSpectrum = response.ok ? await response.json() : null;
       } catch { liveSpectrum = null; }
       await refreshComparison();
+      await refreshStreamLoudness();
+    }
+
+    function streamTarget() {
+      const low = document.getElementById("stream-target-low"), high = document.getElementById("stream-target-high");
+      if (!low.value && !high.value) return { message: "No loudness range set." };
+      const lower = low.valueAsNumber, upper = high.valueAsNumber;
+      if (!Number.isFinite(lower) || !Number.isFinite(upper) || lower >= upper)
+        return { message: "Enter both limits with the lower limit below the upper." };
+      return { lower, upper, message: `Short-term range: ${lower} to ${upper} LUFS. Not an integrated loudness target.` };
+    }
+
+    for (const id of ["stream-target-low", "stream-target-high"]) {
+      document.getElementById(id).addEventListener("input", () => {
+        document.getElementById("stream-target-message").textContent = streamTarget().message;
+      });
+    }
+
+    async function refreshStreamLoudness() {
+      const revision = ++streamLoudnessRevision;
+      const output = document.getElementById("stream-loudness");
+      const device = audioState?.deviceName;
+      const left = mappingCovers(audioState?.updatedAt) ? mappings.mappings.find(item => item.role === "Stream Left")?.input : null;
+      const right = mappingCovers(audioState?.updatedAt) ? mappings.mappings.find(item => item.role === "Stream Right")?.input : null;
+      if (!freshAudio() || !left || !right || left === right || left > audioState.inputChannels || right > audioState.inputChannels) {
+        output.textContent = "Fresh ASIO data and a user-declared livestream stereo mapping are required.";
+        return;
+      }
+      if (audioState.sampleRate !== 48000) {
+        output.textContent = "K-weighted loudness is currently available only at 48 kHz.";
+        return;
+      }
+      try {
+        const response = await fetch(`/api/audio/loudness?left=${left}&right=${right}`, { cache: "no-store" });
+        const result = await response.json();
+        if (revision !== streamLoudnessRevision) return;
+        if (!response.ok) throw new Error(result.error || "Fresh loudness is unavailable.");
+        const age = Date.now() - new Date(result.capturedAt).getTime();
+        if (!freshAudio() || audioState.deviceName !== device || !mappingCovers(audioState.updatedAt) ||
+            mappings.mappings.find(item => item.role === "Stream Left")?.input !== left ||
+            mappings.mappings.find(item => item.role === "Stream Right")?.input !== right ||
+            !Number.isFinite(age) || age < 0 || age > 2000)
+          throw new Error("Loudness is stale or the input mapping changed.");
+        if (!result.shortTermReady) {
+          output.textContent = "Waiting for 3 seconds of uninterrupted mapped livestream audio.";
+          return;
+        }
+        const integrated = result.integratedReady
+          ? result.integratedLufs === null ? "Gated integrated: below the absolute gate or silence." :
+            `Gated integrated: ${result.integratedLufs.toFixed(1)} LUFS over ${result.integratedSeconds.toFixed(1)} seconds.`
+          : `Gated integrated unavailable: ${result.integratedStatus}`;
+        const loudnessRange = !result.rangeReady ? "Loudness range: waiting for 3 seconds of mapped audio." :
+          result.rangeLu === null ? "Loudness range: silence or below gate." :
+          `Estimated loudness range: ${result.rangeLu.toFixed(1)} LU.`;
+        const peak = !result.interpolatedPeakReady ? "Waiting for 1 second of inter-sample peak data." :
+          result.interpolatedPeakDbfs === null ? "Interpolated peak: silence." :
+          `4× interpolated peak: ${result.interpolatedPeakDbfs.toFixed(1)} dBFS over about 1 second; this estimate can under-read and is not certified true peak.`;
+        if (result.shortTermLufs === null) {
+          output.textContent = `Livestream short-term loudness: silence. ${integrated} ${loudnessRange} ${peak} Mapping and tap points are user-declared; not compliance verified.`;
+          return;
+        }
+        const target = streamTarget();
+        const range = target.lower === undefined ? target.message :
+          result.shortTermLufs < target.lower ? "Below your short-term range." :
+          result.shortTermLufs > target.upper ? "Above your short-term range." : "Within your short-term range.";
+        output.textContent = `Livestream: ${result.shortTermLufs.toFixed(1)} LUFS over 3 seconds (K-weighted). ${range} ${integrated} ${loudnessRange} ${peak} Integration and range reset on mapping changes or capture gaps. Mapping and tap points are user-declared; not compliance verified.`;
+      } catch (error) {
+        if (revision === streamLoudnessRevision) output.textContent = error.message;
+      }
     }
 
     async function refreshComparison() {
+      const revision = ++comparisonRevision;
       const output = document.getElementById("mix-comparison");
-      if (!freshAudio() || mappings.deviceName !== audioState.deviceName) {
+      const device = audioState?.deviceName;
+      if (!freshAudio() || !mappingCovers(audioState.updatedAt)) {
         output.textContent = "Fresh ASIO data and mappings for this driver are required.";
         return;
       }
       const role = name => mappings.mappings.find(item => item.role === name)?.input;
       const foh = [role("FOH Left"), role("FOH Right")];
       const stream = [role("Stream Left"), role("Stream Right")];
-      if ([...foh, ...stream].some(input => !input || input > audioState.inputChannels)) {
+      if ([...foh, ...stream].some(input => !input || input > audioState.inputChannels) ||
+          new Set([...foh, ...stream]).size !== 4) {
         output.textContent = "Assign four distinct FOH / Stream inputs in Settings to compare RMS. Mapping and tap points are user-declared.";
         return;
       }
@@ -502,14 +1215,23 @@
           fetch(`/api/audio/stereo?left=${left}&right=${right}`, { cache: "no-store" })));
         if (responses.some(response => !response.ok)) throw new Error("Fresh stereo windows are unavailable.");
         const [front, broadcast] = await Promise.all(responses.map(response => response.json()));
-        if (Math.abs(new Date(front.capturedAt) - new Date(broadcast.capturedAt)) > 250 ||
-            Date.now() - new Date(front.capturedAt) > 2000 ||
-            Date.now() - new Date(broadcast.capturedAt) > 2000) throw new Error("Stereo windows are not sufficiently current.");
+        if (revision !== comparisonRevision) return;
+        const now = Date.now(), frontTime = Date.parse(front.capturedAt), streamTime = Date.parse(broadcast.capturedAt);
+        const mappedInputs = ["FOH Left", "FOH Right", "Stream Left", "Stream Right"].map(role);
+        if (!freshAudio() || audioState.deviceName !== device || !mappingCovers(audioState.updatedAt) ||
+            mappedInputs.some((input, index) => input !== [...foh, ...stream][index]))
+          throw new Error("Audio is stale or the input mapping changed.");
+        if (!Number.isFinite(frontTime) || !Number.isFinite(streamTime) ||
+            frontTime > now || streamTime > now || now - frontTime > 2000 || now - streamTime > 2000 ||
+            Math.abs(frontTime - streamTime) > 250 ||
+            front.leftInput !== foh[0] || front.rightInput !== foh[1] ||
+            broadcast.leftInput !== stream[0] || broadcast.rightInput !== stream[1])
+          throw new Error("Stereo windows are not sufficiently current.");
         const pairRms = item => Math.sqrt((item.measurement.leftRms ** 2 + item.measurement.rightRms ** 2) / 2);
         const frontRms = pairRms(front), streamRms = pairRms(broadcast);
         const delta = frontRms > 0 && streamRms > 0 ? `${(20 * Math.log10(streamRms / frontRms)).toFixed(1)} dB` : "undefined (silence)";
         output.textContent = `Stream vs FOH RMS: ${delta}; FOH correlation: ${front.measurement.correlation?.toFixed(2) ?? "undefined"}; Stream correlation: ${broadcast.measurement.correlation?.toFixed(2) ?? "undefined"}. Inputs and tap points are user-declared; this is not LUFS.`;
-      } catch (error) { output.textContent = error.message; }
+      } catch (error) { if (revision === comparisonRevision) output.textContent = error.message; }
     }
 
     async function refreshMappings() {
@@ -517,7 +1239,7 @@
       if (!response.ok) throw new Error("Could not read mappings.");
       mappings = await response.json();
       document.getElementById("mapping-message").textContent = mappings.mappings.length
-        ? `${mappings.deviceName}: ${mappings.mappings.map(item => `input ${item.input} = ${item.role}, tap ${item.tapPoint || "UNKNOWN"}${item.consoleChannel ? `, WING ${item.consoleChannel}` : ""}`).join("; ")}. User-declared, unverified.`
+        ? `${mappings.deviceName}: ${mappings.mappings.map(item => `input ${item.input} = ${item.role}${item.instrumentRole ? ` (${item.instrumentRole})` : ""}, tap ${item.tapPoint || "UNKNOWN"}${item.consoleChannel ? `, WING ${item.consoleChannel}` : ""}`).join("; ")}. User-declared, unverified.`
         : "No mappings saved.";
     }
 
@@ -528,13 +1250,14 @@
         const input = Number(document.getElementById("mapping-input").value);
         const channelValue = document.getElementById("mapping-channel").value;
         const entry = { input, role: document.getElementById("mapping-role").value,
+          instrumentRole: document.getElementById("mapping-instrument").value || null,
           consoleChannel: channelValue ? Number(channelValue) : null,
           tapPoint: document.getElementById("mapping-tap").value.trim() || "UNKNOWN" };
         const items = mappings.deviceName === deviceName ? mappings.mappings.filter(item => item.input !== input) : [];
         const response = await fetch("/api/audio/mappings", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ deviceName, mappings: [...items, entry] }) });
         const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "Could not save mapping.");
+        if (!response.ok) throw new Error(data.detail || data.error || "Could not save mapping.");
         await refreshMappings();
       } catch (error) { message.textContent = error.message; message.className = "status error"; }
     });
@@ -546,24 +1269,65 @@
           fetch("/api/console/history", { cache: "no-store" })]);
         if (!monitorResponse.ok || !historyResponse.ok) throw new Error("Could not read console monitoring status.");
         const monitor = await monitorResponse.json(), history = await historyResponse.json();
+        consoleMonitor = monitor;
         consoleObservations = history.observations;
+        consoleProcessing = history.processing;
         document.getElementById("console-state").textContent = monitor.active
           ? `Console: ${monitor.lastError ? "monitor error" : monitor.lastSuccess ? "monitoring" : "connecting"}`
           : "Console: monitoring off";
         document.getElementById("monitor-message").textContent = monitor.active
-          ? `Monitoring ${monitor.channels.length} channels at ${monitor.ipAddress}; last success ${monitor.lastSuccess ? new Date(monitor.lastSuccess).toLocaleTimeString() : "none"}${monitor.lastError ? `; last error: ${monitor.lastError}` : ""}. Read requests are paced; refresh time depends on the mixer and network.`
+          ? `Monitoring ${monitor.channels.length} channels at ${monitor.ipAddress}; last basic channel read ${monitor.lastSuccess ? new Date(monitor.lastSuccess).toLocaleTimeString() : "none"}${monitor.lastError ? `; last error: ${monitor.lastError}` : ""}. ${monitor.dumpWarning || ""} Read requests are paced; refresh time depends on the mixer and network.`
           : `Monitoring is off.${monitor.lastError ? ` ${monitor.lastError}` : ""}`;
         document.getElementById("monitor-start").disabled = monitor.active;
         document.getElementById("monitor-stop").disabled = !monitor.active;
-        const list = document.getElementById("history-list");
-        list.replaceChildren();
-        if (!history.changes.length) list.textContent = "No changes observed.";
-        for (const change of history.changes.slice(0, 20)) {
-          const row = document.createElement("div");
-          row.textContent = `${new Date(change.observedAt).toLocaleTimeString()} · ${change.ipAddress} channel ${change.channel} · ${change.field}: ${change.before} → ${change.after}`;
-          list.append(row);
+        const processing = history.processing.find(item => item.ipAddress === document.getElementById("wing-ip").value.trim()
+          && item.snapshot.channel === Number(document.getElementById("channel-number").value));
+        const processingValues = document.getElementById("processing-values");
+        processingValues.replaceChildren();
+        if (!processing) processingValues.textContent = "No monitored processing settings for this channel.";
+        else {
+          const fields = [["Main input group (may not be selected)", processing.snapshot.inputGroup],
+            ["Main input index", processing.snapshot.inputIndex], ["EQ enabled", processing.snapshot.eqEnabled],
+            ["EQ model", processing.snapshot.eqModel], ["Dynamics enabled", processing.snapshot.dynamicsEnabled],
+            ["Dynamics model", processing.snapshot.dynamicsModel], ["Low cut enabled", processing.snapshot.lowCutEnabled],
+            ["Low cut frequency (Hz)", processing.snapshot.lowCutFrequencyHz]];
+          for (const [label, field] of fields) {
+            if (!field) {
+              const row = document.createElement("div");
+              row.textContent = `${label}: not yet read.`;
+              processingValues.append(row);
+              continue;
+            }
+            const observed = new Date(field.retrievedAt).getTime();
+            const started = new Date(monitor.startedAt).getTime();
+            const age = Date.now() - observed;
+            const freshness = !monitor.active || monitor.ipAddress !== processing.ipAddress ||
+              !monitor.channels.includes(processing.snapshot.channel) ? "NOT MONITORED" : monitor.lastError ? "MONITOR ERROR" :
+              Number.isFinite(started) && observed >= started && age >= 0 && age <= 30000 ? "CURRENT" : "STALE";
+            const row = document.createElement("div");
+            row.textContent = `${label}: ${field.value} · ${freshness} · observed ${new Date(field.retrievedAt).toLocaleTimeString()} (hardware unverified)`;
+            processingValues.append(row);
+          }
         }
-      } catch (error) { document.getElementById("monitor-message").textContent = error.message; }
+        historicalChanges = history.changes;
+        renderHistory();
+
+      } catch (error) {
+        consoleMonitor = null;
+        document.getElementById("monitor-message").textContent = error.message;
+      }
+    }
+
+    async function refreshAudioHistory() {
+      const output = document.getElementById("audio-history-status");
+      try {
+        const response = await fetch("/api/audio/history?limit=360", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read audio measurement history.");
+        const history = await response.json();
+        historicalAudio = history.entries;
+        historyStatus = history.status;
+        renderHistory();
+      } catch (error) { output.textContent = error.message; }
     }
 
     async function setMonitoring(start) {
@@ -605,13 +1369,20 @@
         const chatQuestion = document.getElementById("chat-question");
         const chatConsent = document.getElementById("chat-consent");
         chatQuestion.disabled = !copilotAvailable;
-        document.getElementById("chat-send").disabled = !copilotAvailable || !chatConsent.checked;
-        document.getElementById("chat-message").textContent = copilotAvailable
-          ? "Optional chat is enabled by configuration; account/network readiness is checked only when you send."
-          : "Copilot Chat is disabled in the bridge configuration.";
+        chatQuestion.placeholder = copilotAvailable
+          ? "Type your question here."
+          : "Copilot Chat is disabled unless enabled in the bridge configuration.";
+        document.getElementById("chat-send").disabled = !copilotAvailable || !chatPreferencesAvailable || chatPending || !chatConsent.checked;
+        if (!chatPending && !chatHasResult)
+          document.getElementById("chat-message").textContent = copilotAvailable
+            ? "Optional chat is enabled by configuration; account/network readiness is checked only when you send."
+            : "Copilot Chat is disabled in the bridge configuration.";
       } catch {
         bridgeDot.className = "dot bad";
         bridgeState.textContent = "Local bridge unavailable";
+        copilotAvailable = false;
+        document.getElementById("chat-question").disabled = true;
+        document.getElementById("chat-send").disabled = true;
       }
     }
 
@@ -765,7 +1536,7 @@
         const values = document.getElementById("live-values");
         values.replaceChildren();
         values.dataset.retrievedAt = new Date(data.retrievedAt).getTime().toString();
-        for (const [label, value, fieldTime] of [["Channel", `${data.channel} · ${data.name}`, data.nameRetrievedAt], ["Fader", `${data.faderDb} dB`, data.faderRetrievedAt], ["Mute", data.muted ? "Muted" : "Unmuted", data.muteRetrievedAt], ["Source", data.source, null], ["Verified", data.verification, null]]) {
+        for (const [label, value, fieldTime] of [["Effective channel name", `${data.channel} · ${data.name}`, data.nameRetrievedAt], ["Effective fader", `${data.faderDb} dB`, data.faderRetrievedAt], ["Effective mute", `${data.muted ? "Muted" : "Unmuted"} (code ${data.effectiveMute ?? "unknown"})`, data.muteRetrievedAt], ["Source", data.source, null], ["Verified", data.verification, null]]) {
           const row = document.createElement("div");
           if (fieldTime) {
             row.dataset.fieldTime = new Date(fieldTime).getTime().toString();
@@ -790,16 +1561,60 @@
       }
     });
 
-    document.getElementById("chat-consent").addEventListener("change", (event) => {
-      document.getElementById("chat-send").disabled = !copilotAvailable || !event.target.checked;
+    function syncChatPreferences() {
+      const notice = document.getElementById("chat-preferences-status");
+      try {
+        const consent = localStorage.getItem(chatPreferenceKeys.consent) === "true";
+        const audio = localStorage.getItem(chatPreferenceKeys.audio) === "true";
+        document.getElementById("chat-consent").checked = consent;
+        document.getElementById("chat-audio-consent").checked = audio;
+        chatPreferencesAvailable = true;
+        notice.className = "notice";
+        notice.textContent = "These sharing choices are saved in this browser profile for this local app address. Questions are not saved as preferences. Changing a choice does not cancel a request already sent.";
+      } catch {
+        chatPreferencesAvailable = false;
+        document.getElementById("chat-consent").checked = false;
+        document.getElementById("chat-audio-consent").checked = false;
+        notice.className = "notice error";
+        notice.textContent = "Sharing choices cannot be read from this browser. Enable browser storage before using Chat.";
+      }
+      document.getElementById("chat-send").disabled = !copilotAvailable || !chatPreferencesAvailable ||
+        chatPending || !document.getElementById("chat-consent").checked;
+      return chatPreferencesAvailable;
+    }
+
+    for (const [id, key] of [["chat-consent", chatPreferenceKeys.consent], ["chat-audio-consent", chatPreferenceKeys.audio]]) {
+      document.getElementById(id).addEventListener("change", event => {
+        try {
+          localStorage.setItem(key, event.target.checked ? "true" : "false");
+        } catch {
+          chatPreferencesAvailable = false;
+          event.target.checked = false;
+          document.getElementById("chat-preferences-status").className = "notice error";
+          document.getElementById("chat-preferences-status").textContent =
+            "Sharing choices could not be saved. Enable browser storage before using Chat.";
+          document.getElementById("chat-send").disabled = true;
+          return;
+        }
+        syncChatPreferences();
+      });
+    }
+    window.addEventListener("storage", event => {
+      if (event.key === null || Object.values(chatPreferenceKeys).includes(event.key)) syncChatPreferences();
     });
+    syncChatPreferences();
 
     document.getElementById("chat-send").addEventListener("click", async () => {
       const question = document.getElementById("chat-question").value.trim();
       const button = document.getElementById("chat-send");
       const message = document.getElementById("chat-message");
       const output = document.getElementById("chat-response");
+      if (!copilotAvailable || chatPending || !syncChatPreferences() ||
+          !document.getElementById("chat-consent").checked) return;
+      chatPending = true;
+      chatHasResult = false;
       button.disabled = true;
+      message.className = "status";
       message.textContent = document.getElementById("chat-audio-consent").checked
         ? "Sending your question, console summary, and current derived audio measurements…"
         : "Sending your question and console summary…";
@@ -814,27 +1629,41 @@
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || data.error || "Chat request failed.");
         output.textContent = data.response;
+        chatHasResult = true;
         message.textContent = "Response received. Validate recommendations by listening and checking the console.";
       } catch (error) {
+        chatHasResult = true;
         message.className = "status error";
         message.textContent = error.message;
       } finally {
-        button.disabled = !copilotAvailable || !document.getElementById("chat-consent").checked;
+        chatPending = false;
+        button.disabled = !copilotAvailable || !chatPreferencesAvailable || !document.getElementById("chat-consent").checked;
       }
     });
 
-    renderChannels();
-    updateDemo();
+    if (!document.body.classList.contains("chat-window")) {
+      renderChannels();
+      updateDemo();
+      refreshAudioState();
+      refreshSnapshot().catch(error => { document.getElementById("snapshot-summary").textContent = error.message; });
+      refreshAudioHistory();
+      refreshMappings().catch(error => { document.getElementById("mapping-message").textContent = error.message; });
+      refreshMonitoring();
+      setInterval(updateDemo, 250);
+      setInterval(refreshAudioState, 250);
+      setInterval(refreshLiveAnalysis, 1000);
+      setInterval(refreshStereoViews, 1000);
+      setInterval(renderEngineeringView, 1000);
+      setInterval(refreshMonitoring, 5000);
+      setInterval(() => { if (importedSnapshot) refreshSnapshot().catch(error => {
+        document.getElementById("snapshot-summary").textContent = error.message;
+      }); }, 5000);
+      setInterval(refreshAudioHistory, 5000);
+      setInterval(refreshAdviceHistory, 2500);
+      setInterval(refreshChangeComparisons, 10000);
+      setInterval(updateConsoleFreshness, 1000);
+    }
     checkBridge();
-    refreshAsioDevices();
-    refreshAudioState();
-    refreshMappings().catch(error => { document.getElementById("mapping-message").textContent = error.message; });
-    refreshMonitoring();
-    setInterval(updateDemo, 250);
-    setInterval(refreshAudioState, 250);
-    setInterval(refreshLiveAnalysis, 1000);
-    setInterval(refreshMonitoring, 5000);
-    setInterval(updateConsoleFreshness, 1000);
     setInterval(checkBridge, 5000);
   </script>
 </body>

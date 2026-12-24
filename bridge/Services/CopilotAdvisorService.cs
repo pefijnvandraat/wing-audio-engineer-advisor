@@ -17,11 +17,14 @@ public sealed class CopilotAdvisorService : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private CopilotClient? _client;
 
-    public static bool IsEnabled =>
-        string.Equals(
-            Environment.GetEnvironmentVariable("WING_ADVISOR_ENABLE_COPILOT_CHAT"),
-            "true",
-            StringComparison.OrdinalIgnoreCase);
+    public static bool IsEnabled
+    {
+        get
+        {
+            var setting = Environment.GetEnvironmentVariable("WING_ADVISOR_ENABLE_COPILOT_CHAT");
+            return setting is null || string.Equals(setting, "true", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     public async Task<string> AskAsync(string question, string stateContext, string? audioContext, CancellationToken cancellationToken)
     {
@@ -34,6 +37,9 @@ public sealed class CopilotAdvisorService : IAsyncDisposable
         try
         {
             await EnsureClientAsync();
+            var auth = await _client!.GetAuthStatusAsync(cancellationToken);
+            if (!auth.IsAuthenticated)
+                throw new InvalidOperationException("Copilot is not signed in; sign in before enabling chat.");
             await using var session = await _client!.CreateSessionAsync(new CreateSessionOptions
             {
                 Model = "auto",
@@ -73,23 +79,27 @@ public sealed class CopilotAdvisorService : IAsyncDisposable
             return;
         }
 
-        var client = new CopilotClient(new CopilotClientOptions
-        {
-            Mode = CopilotClientMode.Empty,
-            Runtime = RuntimeConnection.ForSpawnedStdio()
-        });
+        var client = CreateClient(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "WingAudioEngineerAdvisor", "Copilot"));
 
         try
         {
             await client.StartAsync();
             _client = client;
         }
+
         catch
         {
             await client.DisposeAsync();
             throw;
         }
     }
+
+    public static CopilotClient CreateClient(string baseDirectory) => new(new CopilotClientOptions
+    {
+        Mode = CopilotClientMode.Empty,
+        Runtime = RuntimeConnection.ForSpawnedStdio(baseDirectory: baseDirectory)
+    });
 
     public async ValueTask DisposeAsync()
     {

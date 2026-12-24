@@ -7,10 +7,7 @@ public static class AudioPromptContext
 {
     public static string Create(AudioCaptureState state, DateTimeOffset now)
     {
-        var age = now - state.UpdatedAt;
-        var fresh = state.Active && state.LastError is null &&
-            age >= TimeSpan.Zero && age <= TimeSpan.FromSeconds(2) &&
-            state.Measurements.Count == state.InputChannels && state.InputChannels is >= 1 and <= 48;
+        var fresh = state.IsFreshAt(now);
         return JsonSerializer.Serialize(new
         {
             source = "ASIO input measurements, not raw audio",

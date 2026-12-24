@@ -19,6 +19,13 @@ public static class OscMessageCodec
         return EncodeString(address);
     }
 
+    public static byte[] CreateChannelDumpQuery(int channel)
+    {
+        if (channel is < 1 or > 40) throw new ArgumentOutOfRangeException(nameof(channel));
+        return EncodeString($"/ch/{channel}")
+            .Concat(EncodeString(",s")).Concat(EncodeString("*")).ToArray();
+    }
+
     public static OscMessage Parse(ReadOnlySpan<byte> packet)
     {
         if (packet.Length == 0 || packet.Length % 4 != 0)
@@ -106,14 +113,18 @@ public static class OscMessageCodec
         }
 
         var parts = address.Split('/');
-        if (parts.Length != 4 ||
+        if (parts.Length < 4 ||
             !int.TryParse(parts[2], out var channel) ||
-            channel is < 1 or > 40)
+            channel is < 1 or > 40 ||
+            parts[2] != channel.ToString(System.Globalization.CultureInfo.InvariantCulture))
         {
             return false;
         }
 
-        return parts[3] is "$name" or "$fdr" or "$mute";
+        return (parts.Length == 4 && parts[3] is ("$name" or "$fdr" or "$mute")) ||
+            (parts.Length == 5 && parts[3] is ("eq" or "dyn") && parts[4] is ("on" or "mdl")) ||
+            (parts.Length == 5 && parts[3] == "flt" && parts[4] is ("lc" or "lcf")) ||
+            (parts.Length == 6 && parts[3] == "in" && parts[4] == "conn" && parts[5] is ("grp" or "in"));
     }
 
     private static byte[] EncodeString(string value)
