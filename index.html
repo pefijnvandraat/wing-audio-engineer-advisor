@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>WING Audio Engineer Advisor Live</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1118;
+      --panel: #151d27;
+      --panel-2: #1b2633;
+      --border: #2b3a4b;
+      --text: #e6edf3;
+      --muted: #91a0b2;
+      --green: #39d98a;
+      --yellow: #f7c948;
+      --red: #ff6b6b;
+      --blue: #58a6ff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 "Segoe UI", sans-serif;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: #101721;
+    }
+
+    h1 { margin: 0; font-size: 17px; letter-spacing: .04em; }
+    h2 { margin: 0 0 12px; font-size: 15px; }
+    h3 { margin: 0 0 6px; font-size: 13px; }
+    .status-row, .controls, .inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .status { color: var(--muted); font-size: 12px; }
+    .dot { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 50%; background: var(--yellow); }
+    .dot.good { background: var(--green); }
+    .dot.bad { background: var(--red); }
+    .pill { border: 1px solid var(--border); border-radius: 999px; padding: 4px 9px; color: var(--muted); font-size: 11px; }
+    .demo-banner {
+      padding: 8px 22px;
+      background: #4a3813;
+      color: #ffe6a3;
+      font-weight: 700;
+      letter-spacing: .08em;
+      text-align: center;
+    }
+
+    main { display: grid; grid-template-columns: minmax(250px, 1fr) minmax(350px, 1.55fr) minmax(250px, 1fr); gap: 14px; padding: 14px; }
+    .panel { min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+    .channels { display: grid; gap: 7px; max-height: 68vh; overflow: auto; }
+    .channel {
+      display: grid;
+      grid-template-columns: 28px minmax(90px, 1fr) 92px;
+      align-items: center;
+      gap: 8px;
+      padding: 8px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: var(--panel-2);
+      cursor: pointer;
+    }
+    .channel[aria-selected="true"] { border-color: var(--blue); }
+    .channel .num, .subtle { color: var(--muted); font-size: 11px; }
+    .meter { height: 7px; overflow: hidden; border-radius: 6px; background: #091018; }
+    .meter > span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--green) 0 62%, var(--yellow) 62% 82%, var(--red) 82%); }
+    .center-stack { display: grid; gap: 14px; }
+    canvas { display: block; width: 100%; height: 240px; border-radius: 6px; background: #0a1119; }
+    .metric-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .metric { padding: 10px; border-radius: 7px; background: var(--panel-2); }
+    .metric strong { display: block; margin-top: 4px; font-size: 18px; }
+    .notice { margin: 0; color: var(--muted); }
+    .field { display: grid; gap: 5px; min-width: 130px; }
+    label { color: var(--muted); font-size: 12px; }
+    input, select, button {
+      min-height: 36px;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #0c141d;
+      color: var(--text);
+      font: inherit;
+    }
+    button { cursor: pointer; background: #1d344c; border-color: #315a82; }
+    button:hover { background: #264665; }
+    button:disabled { cursor: not-allowed; opacity: .55; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+    footer { padding: 12px 22px 18px; color: var(--muted); font-size: 12px; }
+    .wide { grid-column: 1 / -1; }
+    .live-values { display: grid; gap: 8px; margin-top: 12px; }
+    .live-values div { display: flex; justify-content: space-between; gap: 14px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .error { color: var(--red); }
+    .ok { color: var(--green); }
+    .live-banner { background: #123b45; color: #b6f0f7; }
+    [hidden] { display: none !important; }
+    .settings { max-width: 1200px; margin: auto; padding: 14px; display: grid; gap: 14px; }
+    .advice-item { margin: 8px 0; padding: 10px; background: var(--panel-2); border-left: 3px solid var(--yellow); }
+    .advice-item.high { border-color: var(--red); }
+    textarea { width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: #0c141d; color: var(--text); font: inherit; }
+    select { min-width: 220px; }
+
+    @media (max-width: 1050px) {
+      main { grid-template-columns: minmax(220px, .8fr) minmax(300px, 1.4fr); }
+      .advisor { grid-column: 1 / -1; }
+    }
+    @media (max-width: 680px) {
+      header { align-items: flex-start; flex-direction: column; }
+      main { grid-template-columns: 1fr; }
+      .advisor { grid-column: auto; }
+      .channels { max-height: 34vh; }
+      .wide { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>WING AUDIO ENGINEER ADVISOR LIVE</h1>
+    <div class="status-row" aria-live="polite">
+      <span class="status"><i id="bridge-dot" class="dot"></i><span id="bridge-state">Checking local bridge…</span></span>
+      <span class="pill" id="console-state">Console: not connected</span>
+      <span class="pill" id="audio-state-pill">Audio: not connected</span>
+      <span class="pill">Read-only</span>
+      <button id="open-settings">Settings</button>
+      <button id="close-settings" hidden>Return to dashboard</button>
+    </div>
+  </header>
+  <div class="demo-banner" id="demo-banner">DEMO MODE: SIMULATED DATA — NOT FROM A MIXER OR AUDIO DEVICE</div>
+
+  <main>
+    <section class="panel">
+      <div class="inline" style="justify-content:space-between;margin-bottom:12px">
+        <h2>Channel overview</h2>
+        <span class="pill" id="view-source">Simulated</span>
+      </div>
+      <div id="channels" class="channels" aria-label="Channels"></div>
+    </section>
+
+    <section class="center-stack">
+      <div class="panel" id="asio-settings">
+        <h2>ASIO audio capture · input only</h2>
+        <p class="notice">The bridge requests capture inputs only; no playback channels or routing changes. Input-to-WING mapping remains UNKNOWN.</p>
+        <div class="controls" style="margin-top:12px">
+          <div class="field"><label for="asio-device">ASIO device</label><select id="asio-device"><option value="">Refresh device list</option></select></div>
+          <button id="asio-refresh">Refresh devices</button>
+          <div class="field"><label for="asio-rate">Requested sample rate</label><select id="asio-rate"><option value="48000">48 kHz</option><option value="44100">44.1 kHz</option><option value="96000">96 kHz</option></select></div>
+          <div class="field"><label for="asio-channels">Input channels (max 48)</label><input id="asio-channels" type="number" min="1" max="48" value="48"></div>
+          <button id="asio-start">Start capture</button>
+          <button id="asio-stop" disabled>Stop capture</button>
+        </div>
+        <p id="capture-message" class="status" role="status">ASIO capture is stopped.</p>
+      </div>
+      <div class="panel">
+        <div class="inline" style="justify-content:space-between">
+          <div>
+            <h2 id="selected-title">01 · Kick</h2>
+            <p class="notice" id="selected-source">Simulated demonstration signal</p>
+          </div>
+          <span class="pill" id="tap-point">Tap point: UNKNOWN</span>
+        </div>
+        <div class="metric-grid" style="margin:12px 0">
+          <div class="metric"><span class="subtle">Peak</span><strong id="peak">— dBFS</strong></div>
+          <div class="metric"><span class="subtle">RMS</span><strong id="rms">— dBFS</strong></div>
+          <div class="metric"><span class="subtle">Status</span><strong id="signal-status">DEMO</strong></div>
+        </div>
+        <canvas id="spectrum" width="900" height="300" aria-label="Simulated spectrum"></canvas>
+        <p class="subtle" id="spectrum-label">SIMULATED spectrum</p>
+      </div>
+      <div class="panel" id="console-settings">
+        <h2>Live WING read-only query</h2>
+        <p class="notice">Manual IP only. Discovery uses the documented WING UDP probe; channel read requires firmware in the inspected document range.</p>
+        <div class="controls" style="margin-top:12px">
+          <div class="field"><label for="wing-ip">WING IPv4 address</label><input id="wing-ip" inputmode="decimal" placeholder="192.168.1.62"></div>
+          <button id="discover">Test connection</button>
+          <div class="field"><label for="channel-number">Channel (1–40)</label><input id="channel-number" type="number" min="1" max="40" value="1"></div>
+          <button id="read-channel" disabled>Read channel</button>
+        </div>
+        <p id="live-message" class="status" role="status">No console settings are shown as live.</p>
+        <div id="live-values" class="live-values" hidden></div>
+        <div class="controls" style="margin-top:12px">
+          <button id="monitor-start">Monitor all 40 channels</button>
+          <button id="monitor-stop">Stop monitoring</button>
+        </div>
+        <p class="status" id="monitor-message">Monitoring is off. Only documented name, fader and mute reads are supported.</p>
+      </div>
+    </section>
+
+    <aside class="panel advisor">
+      <h2>All-input advice</h2>
+      <p class="notice">Evaluated from every captured input, independently of the selected detail channel. Advisory only.</p>
+      <div class="metric" style="margin-top:12px">
+        <h3>Prioritized observations</h3>
+        <div id="advice-feed" aria-live="polite">No live audio is being analyzed.</div>
+      </div>
+      <div class="metric" style="margin-top:8px"><h3>FOH / livestream</h3><p class="notice" id="mix-comparison">Assign explicit stereo inputs in Settings to compare measured RMS levels. Mapping and tap points are user-declared.</p></div>
+      <div class="metric" style="margin-top:8px">
+        <h3>Optional Copilot Chat</h3>
+        <p class="notice">Optional online service. With consent, your question and cached console settings are sent to the configured model. You can also separately include current, derived ASIO measurements. No raw audio is sent. Each question starts a new conversation.</p>
+        <label class="inline" style="margin:12px 0">
+          <input id="chat-consent" type="checkbox">
+          I agree to send this question and chat context, including current queried console settings, to the configured model
+        </label>
+        <label class="inline" style="margin:12px 0">
+          <input id="chat-audio-consent" type="checkbox">
+          Also send current ASIO input levels and measurement metadata to the model
+        </label>
+        <label class="field" for="chat-question">Ask about retrieved settings or audio measurements</label>
+        <textarea id="chat-question" rows="3" maxlength="4000" placeholder="Copilot Chat is disabled unless enabled in the bridge configuration." disabled></textarea>
+        <button id="chat-send" disabled style="margin-top:8px">Send to Copilot</button>
+        <p id="chat-message" class="status" role="status">Copilot Chat is disabled in this build by default.</p>
+        <pre id="chat-response" aria-live="polite"></pre>
+      </div>
+    </aside>
+
+    <section class="panel wide">
+      <h2>History</h2>
+      <p class="notice">Latest 1,000 observed console changes are saved locally, separately per app port. <a href="/api/report">Download JSON report</a>.</p>
+      <div id="history-list" class="status">No changes observed.</div>
+    </section>
+  </main>
+  <section class="settings" id="settings-view" hidden aria-label="Settings">
+    <div class="panel"><h2>Settings</h2><p class="notice">Changes here do not change mixer settings. Monitoring continues while this view is open.</p></div>
+    <div class="panel" id="mapping-settings">
+      <h2>Input mapping and tap point</h2>
+      <p class="notice">Your declarations are not verified against the mixer. Mappings apply only to the named driver and last until the bridge stops.</p>
+      <div class="controls" style="margin-top:12px">
+        <div class="field"><label for="mapping-input">ASIO input</label><input id="mapping-input" type="number" min="1" max="48" value="1"></div>
+        <div class="field"><label for="mapping-role">Role</label><select id="mapping-role"><option>Unassigned</option><option>Channel</option><option>FOH Left</option><option>FOH Right</option><option>Stream Left</option><option>Stream Right</option></select></div>
+        <div class="field"><label for="mapping-channel">WING channel (optional)</label><input id="mapping-channel" type="number" min="1" max="40"></div>
+        <div class="field"><label for="mapping-tap">Tap point</label><input id="mapping-tap" maxlength="80" placeholder="UNKNOWN"></div>
+        <button id="mapping-save">Save input mapping</button>
+      </div>
+      <p id="mapping-message" class="status">No mappings saved.</p>
+    </div>
+  </section>
+
+  <footer>
+    Advisory only. This dashboard has no mixer-write control. No automatic adjustments, snapshot recall, USB playback, or network scanning are performed.
+  </footer>
+
+  <script>
+    "use strict";
+    const demoChannels = [
+      "Kick", "Snare", "Hi-Hat", "Tom 1", "Tom 2", "Overhead L", "Overhead R", "Bass Guitar",
+      "Electric Guitar L", "Electric Guitar R", "Acoustic Guitar", "Keyboard L", "Keyboard R",
+      "Lead Vocal", "Backing Vocal 1", "Backing Vocal 2"
+    ].map((name, index) => ({ number: index + 1, name, phase: index * 0.71 }));
+
+    const channelContainer = document.getElementById("channels");
+    const selectedTitle = document.getElementById("selected-title");
+    const bridgeDot = document.getElementById("bridge-dot");
+    const bridgeState = document.getElementById("bridge-state");
+    const spectrum = document.getElementById("spectrum");
+    const ctx = spectrum.getContext("2d");
+    let selectedChannel = demoChannels[0];
+    let discovered = false;
+    let copilotAvailable = false;
+    let audioState = null;
+    let wasAudioActive = false;
+    let mappings = { deviceName: "", mappings: [] };
+    let consoleObservations = [];
+    let liveSpectrum = null;
+    let tick = 0;
+    document.getElementById("settings-view").insertBefore(document.getElementById("asio-settings"), document.getElementById("mapping-settings"));
+    document.getElementById("settings-view").insertBefore(document.getElementById("console-settings"), document.getElementById("mapping-settings"));
+    document.getElementById("open-settings").addEventListener("click", () => {
+      document.querySelector("main").hidden = true;
+      document.getElementById("settings-view").hidden = false;
+      document.getElementById("open-settings").hidden = true;
+      document.getElementById("close-settings").hidden = false;
+    });
+    document.getElementById("close-settings").addEventListener("click", () => {
+      document.querySelector("main").hidden = false;
+      document.getElementById("settings-view").hidden = true;
+      document.getElementById("open-settings").hidden = false;
+      document.getElementById("close-settings").hidden = true;
+    });
+
+    function freshAudio() {
+      return audioState?.active === true && !audioState.lastError &&
+        audioState.measurements.length > 0 && Date.now() - new Date(audioState.updatedAt).getTime() < 2000;
+    }
+
+    function db(value) {
+      const number = Number(value);
+      return Number.isFinite(number) ? number.toFixed(1) : "−∞";
+    }
+
+    function demoLevel(channel, frame) {
+      return Math.max(0, Math.min(1, 0.56 + 0.27 * Math.sin(frame * 0.08 + channel.phase)));
+    }
+
+    function renderChannels() {
+      channelContainer.replaceChildren();
+      const live = audioState?.active === true;
+      const channels = live
+        ? audioState.measurements.map((measurement, index) => ({
+            number: index + 1,
+            name: `ASIO In ${String(index + 1).padStart(2, "0")}`,
+            measurement
+          }))
+        : demoChannels;
+      if (live && !channels.some(channel => channel.number === selectedChannel.number)) {
+        selectedChannel = channels[0] || { number: 1, name: "ASIO In 01" };
+      }
+
+      for (const channel of channels) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "channel";
+        row.setAttribute("aria-selected", String(channel.number === selectedChannel.number));
+        const level = live
+          ? Math.round(Math.max(0, Math.min(1, (Number(channel.measurement.peakDbfs) + 60) / 60)) * 100)
+          : Math.round(demoLevel(channel, tick) * 100);
+        const number = document.createElement("span");
+        number.className = "num";
+        number.textContent = String(channel.number).padStart(2, "0");
+        const name = document.createElement("span");
+        name.textContent = channel.name;
+        const meter = document.createElement("span");
+        meter.className = "meter";
+        const fill = document.createElement("span");
+        fill.style.width = `${level}%`;
+        meter.append(fill);
+        row.append(number, name, meter);
+        row.addEventListener("click", () => {
+          selectedChannel = channel;
+          selectedTitle.textContent = `${String(channel.number).padStart(2, "0")} · ${channel.name}`;
+          if (live) updateLiveMeasurement();
+          renderChannels();
+        });
+        channelContainer.append(row);
+      }
+    }
+
+    function updateLiveMeasurement() {
+      if (audioState?.active !== true) return;
+      const measurement = audioState.measurements[selectedChannel.number - 1];
+      if (!measurement) return;
+      selectedTitle.textContent = `${String(selectedChannel.number).padStart(2, "0")} · ASIO In ${String(selectedChannel.number).padStart(2, "0")}`;
+      const mapping = mappings.deviceName === audioState.deviceName ? mappings.mappings.find(item => item.input === selectedChannel.number) : null;
+      document.getElementById("tap-point").textContent = `Tap point: ${mapping?.tapPoint || "UNKNOWN"} (user-declared)`;
+      document.getElementById("selected-source").textContent = `ASIO input samples · ${mapping?.consoleChannel ? `WING channel ${mapping.consoleChannel} (user-declared)` : "WING mapping UNKNOWN"}`;
+      document.getElementById("peak").textContent = freshAudio() ? `${db(measurement.peakDbfs)} dBFS` : "—";
+      document.getElementById("rms").textContent = freshAudio() ? `${db(measurement.rmsDbfs)} dBFS` : "—";
+      document.getElementById("signal-status").textContent = freshAudio() ? "LIVE ASIO" : "STALE";
+    }
+
+    function drawDemoSpectrum() {
+      const { width, height } = spectrum;
+      ctx.clearRect(0, 0, width, height);
+      ctx.strokeStyle = "#233344";
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 6; i++) {
+        const y = 16 + (height - 32) * i / 5;
+        ctx.beginPath(); ctx.moveTo(42, y); ctx.lineTo(width - 10, y); ctx.stroke();
+      }
+      ctx.strokeStyle = "#58a6ff";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let x = 0; x < width - 58; x++) {
+        const u = x / (width - 58);
+        const peak1 = Math.exp(-Math.pow((u - 0.14) * 20, 2)) * 0.38;
+        const peak2 = Math.exp(-Math.pow((u - 0.43) * 28, 2)) * 0.23;
+        const ripple = 0.035 * Math.sin(x * 0.06 + tick * 0.04) + 0.018 * Math.sin(x * 0.19);
+        const y = height - 20 - (0.12 + peak1 + peak2 + ripple) * (height - 45);
+        if (x === 0) ctx.moveTo(42 + x, y); else ctx.lineTo(42 + x, y);
+      }
+      ctx.stroke();
+      ctx.fillStyle = "#91a0b2";
+      ctx.font = "12px Segoe UI";
+      ctx.fillText("20 Hz", 42, height - 5);
+      ctx.fillText("1 kHz", width / 2 - 15, height - 5);
+      ctx.fillText("20 kHz", width - 55, height - 5);
+    }
+
+    function updateDemo() {
+      tick++;
+      if (audioState?.active === true) {
+        updateLiveMeasurement();
+      } else {
+        const value = demoLevel(selectedChannel, tick);
+        document.getElementById("peak").textContent = `${(-18 + value * 14).toFixed(1)} dBFS`;
+        document.getElementById("rms").textContent = `${(-28 + value * 12).toFixed(1)} dBFS`;
+        document.getElementById("signal-status").textContent = "SIMULATED";
+      }
+      renderChannels();
+      if (audioState?.active === true) drawLiveSpectrum();
+      else drawDemoSpectrum();
+    }
+
+    function drawLiveSpectrum() {
+      const { width, height } = spectrum;
+      ctx.clearRect(0, 0, width, height);
+      if (!freshAudio() || !liveSpectrum || liveSpectrum.input !== selectedChannel.number ||
+          Date.now() - new Date(liveSpectrum.capturedAt).getTime() > 2000) {
+        ctx.fillStyle = "#91a0b2"; ctx.fillText("Waiting for fresh ASIO spectrum", 30, 40); return;
+      }
+      ctx.strokeStyle = "#58a6ff"; ctx.beginPath();
+      const maxHz = Math.min(20000, liveSpectrum.sampleRate / 2);
+      for (let x = 0; x < width; x++) {
+        const hz = 20 * Math.pow(maxHz / 20, x / Math.max(1, width - 1));
+        const bin = liveSpectrum.bins[Math.min(liveSpectrum.bins.length - 1, Math.round(hz * 4096 / liveSpectrum.sampleRate))];
+        const level = Math.max(-100, Math.min(0, Number(bin.levelDbfs)));
+        const y = 10 + (height - 20) * (-level / 100);
+        if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    async function refreshLiveAnalysis() {
+      const feed = document.getElementById("advice-feed");
+      feed.replaceChildren();
+      if (!freshAudio()) {
+        liveSpectrum = null;
+        document.getElementById("mix-comparison").textContent = "Fresh ASIO data and user-declared FOH / Stream mappings are required.";
+        if (!audioState || audioState.active || audioState.lastError) {
+          feed.textContent = "Audio is stale or unavailable; no live or simulated advice is shown.";
+          return;
+        }
+        try {
+          const response = await fetch("/api/demo/advice", { cache: "no-store" });
+          if (!response.ok) throw new Error("Demo advice is unavailable.");
+          const demo = await response.json();
+          if (!audioState || audioState.active || audioState.lastError) return;
+          const label = document.createElement("div");
+          label.className = "status";
+          label.textContent = "SIMULATED DEMO ONLY — not from audio or mixer data.";
+          feed.append(label);
+          for (const advice of demo.advice) {
+            const item = document.createElement("div");
+            item.className = `advice-item ${advice.severity === "HIGH" ? "high" : ""}`;
+            item.textContent = `SIMULATED · ${advice.severity} · input ${advice.input} · ${new Date(advice.observedAt).toLocaleTimeString()} — ${advice.message}`;
+            feed.append(item);
+          }
+        } catch (error) {
+          feed.textContent = error.message;
+        }
+        return;
+      }
+      if (!audioState.adviceEvaluatedAt) {
+        feed.textContent = "Waiting for the first complete analysis interval.";
+      } else if (Date.now() - new Date(audioState.adviceEvaluatedAt).getTime() > 2500) {
+        feed.textContent = "Advice is stale; waiting for a fresh interval.";
+        return;
+      } else if (!audioState.advice.length) feed.textContent = "No high-level input warnings in the latest completed interval.";
+      if (!audioState.spectrumEvaluatedAt || Date.now() - new Date(audioState.spectrumEvaluatedAt).getTime() > 2500) {
+        const status = document.createElement("div");
+        status.className = "status";
+        status.textContent = "All-input spectral analysis is waiting for a fresh window.";
+        feed.append(status);
+      }
+      for (const advice of audioState.advice) {
+        if (advice.source.includes("FFT") && Date.now() - new Date(advice.observedAt).getTime() > 2500) continue;
+        const item = document.createElement("div");
+        item.className = `advice-item ${advice.severity === "HIGH" ? "high" : ""}`;
+        const mapping = mappings.deviceName === audioState.deviceName ? mappings.mappings.find(entry => entry.input === advice.input) : null;
+        const ip = document.getElementById("wing-ip").value.trim();
+        const observation = mapping?.consoleChannel ? consoleObservations.find(entry =>
+          entry.ipAddress === ip && entry.snapshot.channel === mapping.consoleChannel &&
+          entry.snapshot.muteRetrievedAt &&
+          Date.now() - new Date(entry.snapshot.muteRetrievedAt).getTime() >= 0 &&
+          Date.now() - new Date(entry.snapshot.muteRetrievedAt).getTime() <= 30000) : null;
+        const context = mapping
+          ? ` Role: ${mapping.role}; tap: ${mapping.tapPoint || "UNKNOWN"}; mapping user-declared, unverified.${observation?.snapshot.muted ? " The mapped WING channel was last read as muted; verify the mapping and tap point." : ""}`
+          : " WING mapping and tap point are unknown.";
+        item.textContent = `${advice.severity} · ASIO input ${advice.input} · ${advice.source} · ${new Date(advice.observedAt).toLocaleTimeString()} — ${advice.message}${context}`;
+        feed.append(item);
+      }
+      try {
+        const response = await fetch(`/api/audio/spectrum/${selectedChannel.number}`, { cache: "no-store" });
+        liveSpectrum = response.ok ? await response.json() : null;
+      } catch { liveSpectrum = null; }
+      await refreshComparison();
+    }
+
+    async function refreshComparison() {
+      const output = document.getElementById("mix-comparison");
+      if (!freshAudio() || mappings.deviceName !== audioState.deviceName) {
+        output.textContent = "Fresh ASIO data and mappings for this driver are required.";
+        return;
+      }
+      const role = name => mappings.mappings.find(item => item.role === name)?.input;
+      const foh = [role("FOH Left"), role("FOH Right")];
+      const stream = [role("Stream Left"), role("Stream Right")];
+      if ([...foh, ...stream].some(input => !input || input > audioState.inputChannels)) {
+        output.textContent = "Assign four distinct FOH / Stream inputs in Settings to compare RMS. Mapping and tap points are user-declared.";
+        return;
+      }
+      try {
+        const responses = await Promise.all([foh, stream].map(([left, right]) =>
+          fetch(`/api/audio/stereo?left=${left}&right=${right}`, { cache: "no-store" })));
+        if (responses.some(response => !response.ok)) throw new Error("Fresh stereo windows are unavailable.");
+        const [front, broadcast] = await Promise.all(responses.map(response => response.json()));
+        if (Math.abs(new Date(front.capturedAt) - new Date(broadcast.capturedAt)) > 250 ||
+            Date.now() - new Date(front.capturedAt) > 2000 ||
+            Date.now() - new Date(broadcast.capturedAt) > 2000) throw new Error("Stereo windows are not sufficiently current.");
+        const pairRms = item => Math.sqrt((item.measurement.leftRms ** 2 + item.measurement.rightRms ** 2) / 2);
+        const frontRms = pairRms(front), streamRms = pairRms(broadcast);
+        const delta = frontRms > 0 && streamRms > 0 ? `${(20 * Math.log10(streamRms / frontRms)).toFixed(1)} dB` : "undefined (silence)";
+        output.textContent = `Stream vs FOH RMS: ${delta}; FOH correlation: ${front.measurement.correlation?.toFixed(2) ?? "undefined"}; Stream correlation: ${broadcast.measurement.correlation?.toFixed(2) ?? "undefined"}. Inputs and tap points are user-declared; this is not LUFS.`;
+      } catch (error) { output.textContent = error.message; }
+    }
+
+    async function refreshMappings() {
+      const response = await fetch("/api/audio/mappings", { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not read mappings.");
+      mappings = await response.json();
+      document.getElementById("mapping-message").textContent = mappings.mappings.length
+        ? `${mappings.deviceName}: ${mappings.mappings.map(item => `input ${item.input} = ${item.role}, tap ${item.tapPoint || "UNKNOWN"}${item.consoleChannel ? `, WING ${item.consoleChannel}` : ""}`).join("; ")}. User-declared, unverified.`
+        : "No mappings saved.";
+    }
+
+    document.getElementById("mapping-save").addEventListener("click", async () => {
+      const message = document.getElementById("mapping-message");
+      try {
+        const deviceName = audioState?.active ? audioState.deviceName : document.getElementById("asio-device").value;
+        const input = Number(document.getElementById("mapping-input").value);
+        const channelValue = document.getElementById("mapping-channel").value;
+        const entry = { input, role: document.getElementById("mapping-role").value,
+          consoleChannel: channelValue ? Number(channelValue) : null,
+          tapPoint: document.getElementById("mapping-tap").value.trim() || "UNKNOWN" };
+        const items = mappings.deviceName === deviceName ? mappings.mappings.filter(item => item.input !== input) : [];
+        const response = await fetch("/api/audio/mappings", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceName, mappings: [...items, entry] }) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not save mapping.");
+        await refreshMappings();
+      } catch (error) { message.textContent = error.message; message.className = "status error"; }
+    });
+
+    async function refreshMonitoring() {
+      try {
+        const [monitorResponse, historyResponse] = await Promise.all([
+          fetch("/api/console/monitor", { cache: "no-store" }),
+          fetch("/api/console/history", { cache: "no-store" })]);
+        if (!monitorResponse.ok || !historyResponse.ok) throw new Error("Could not read console monitoring status.");
+        const monitor = await monitorResponse.json(), history = await historyResponse.json();
+        consoleObservations = history.observations;
+        document.getElementById("console-state").textContent = monitor.active
+          ? `Console: ${monitor.lastError ? "monitor error" : monitor.lastSuccess ? "monitoring" : "connecting"}`
+          : "Console: monitoring off";
+        document.getElementById("monitor-message").textContent = monitor.active
+          ? `Monitoring ${monitor.channels.length} channels at ${monitor.ipAddress}; last success ${monitor.lastSuccess ? new Date(monitor.lastSuccess).toLocaleTimeString() : "none"}${monitor.lastError ? `; last error: ${monitor.lastError}` : ""}. Read requests are paced; refresh time depends on the mixer and network.`
+          : `Monitoring is off.${monitor.lastError ? ` ${monitor.lastError}` : ""}`;
+        document.getElementById("monitor-start").disabled = monitor.active;
+        document.getElementById("monitor-stop").disabled = !monitor.active;
+        const list = document.getElementById("history-list");
+        list.replaceChildren();
+        if (!history.changes.length) list.textContent = "No changes observed.";
+        for (const change of history.changes.slice(0, 20)) {
+          const row = document.createElement("div");
+          row.textContent = `${new Date(change.observedAt).toLocaleTimeString()} · ${change.ipAddress} channel ${change.channel} · ${change.field}: ${change.before} → ${change.after}`;
+          list.append(row);
+        }
+      } catch (error) { document.getElementById("monitor-message").textContent = error.message; }
+    }
+
+    async function setMonitoring(start) {
+      try {
+        const response = await fetch(`/api/console/monitor/${start ? "start" : "stop"}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: start ? JSON.stringify({ ipAddress: document.getElementById("wing-ip").value.trim(),
+            channels: Array.from({ length: 40 }, (_, index) => index + 1) }) : undefined
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not change monitoring.");
+        await refreshMonitoring();
+      } catch (error) { document.getElementById("monitor-message").textContent = error.message; }
+    }
+    document.getElementById("monitor-start").addEventListener("click", () => setMonitoring(true));
+    document.getElementById("monitor-stop").addEventListener("click", () => setMonitoring(false));
+
+    function updateConsoleFreshness() {
+      const values = document.getElementById("live-values");
+      if (values.hidden) return;
+      for (const row of values.querySelectorAll("[data-field-time]")) {
+        const time = Number(row.dataset.fieldTime);
+        const age = Date.now() - time;
+        const fresh = time > 0 && age >= 0 && age <= 30000;
+        const status = row.lastElementChild;
+        status.textContent = `${row.dataset.value} · ${fresh ? "CURRENT" : "STALE"}${time > 0 ? ` · ${Math.round(age / 1000)} s ago` : ""}`;
+        status.className = fresh ? "" : "error";
+      }
+    }
+
+    async function checkBridge() {
+      try {
+        const response = await fetch("/api/healthz", { cache: "no-store" });
+        if (!response.ok) throw new Error("Bridge is unavailable");
+        const status = await response.json();
+        bridgeDot.className = "dot good";
+        bridgeState.textContent = "Local bridge ready";
+        copilotAvailable = status.copilotChat === "enabled";
+        const chatQuestion = document.getElementById("chat-question");
+        const chatConsent = document.getElementById("chat-consent");
+        chatQuestion.disabled = !copilotAvailable;
+        document.getElementById("chat-send").disabled = !copilotAvailable || !chatConsent.checked;
+        document.getElementById("chat-message").textContent = copilotAvailable
+          ? "Optional chat is enabled by configuration; account/network readiness is checked only when you send."
+          : "Copilot Chat is disabled in the bridge configuration.";
+      } catch {
+        bridgeDot.className = "dot bad";
+        bridgeState.textContent = "Local bridge unavailable";
+      }
+    }
+
+    async function refreshAsioDevices() {
+      const select = document.getElementById("asio-device");
+      const message = document.getElementById("capture-message");
+      try {
+        const response = await fetch("/api/audio/devices", { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "ASIO device enumeration failed.");
+        select.replaceChildren(new Option(data.devices.length ? "Select an ASIO device" : "No ASIO device detected", ""));
+        for (const name of data.devices) select.add(new Option(name, name));
+        message.textContent = data.devices.length
+          ? `Found ${data.devices.length} ASIO device(s). Driver channel count and sample-rate support are checked on start.`
+          : data.supported ? "No ASIO device is currently available." : "ASIO capture requires Windows.";
+      } catch (error) {
+        message.className = "status error";
+        message.textContent = error.message;
+      }
+    }
+
+    async function refreshAudioState() {
+      try {
+        const response = await fetch("/api/audio/state", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not read audio capture status.");
+        audioState = await response.json();
+        const active = audioState.active === true;
+        document.getElementById("audio-state-pill").textContent = active
+          ? `ASIO: ${audioState.sampleRate} Hz · ${audioState.inputChannels} inputs`
+          : "Audio: not connected";
+        const banner = document.getElementById("demo-banner");
+        banner.classList.toggle("live-banner", active);
+        banner.textContent = active
+          ? freshAudio() ? "LIVE ASIO INPUTS · MAPPINGS ARE USER-DECLARED" : "ASIO ACTIVE · WAITING FOR FRESH DATA"
+          : "DEMO MODE: SIMULATED DATA — NOT FROM A MIXER OR AUDIO DEVICE";
+        document.getElementById("view-source").textContent = active ? (freshAudio() ? "ASIO input" : "ASIO stale") : "Simulated";
+        document.getElementById("spectrum-label").textContent = active ? "ASIO FFT · 4096-frame Hann window, dBFS peak magnitude" : "SIMULATED spectrum";
+        spectrum.setAttribute("aria-label", active ? "ASIO input spectrum" : "Simulated spectrum");
+        document.getElementById("asio-start").disabled = active;
+        document.getElementById("asio-stop").disabled = !active;
+        document.getElementById("capture-message").className = audioState.lastError ? "status error" : "status";
+        document.getElementById("capture-message").textContent = audioState.lastError
+          || (active
+            ? `Capturing ${audioState.inputChannels} actual ASIO inputs · ${audioState.bufferFrames} frames/buffer · ${audioState.overruns} dropped buffers.`
+            : "ASIO capture is stopped.");
+        if (active) {
+          document.getElementById("selected-source").textContent = "Measured ASIO input samples · WING mapping UNKNOWN";
+          if (!audioState.measurements.length) {
+            selectedTitle.textContent = "Waiting for ASIO input samples";
+            document.getElementById("peak").textContent = "—";
+            document.getElementById("rms").textContent = "—";
+            document.getElementById("signal-status").textContent = "WAITING";
+          }
+          renderChannels();
+          updateLiveMeasurement();
+        } else {
+          document.getElementById("selected-source").textContent = "Simulated demonstration signal";
+          document.getElementById("tap-point").textContent = "Tap point: UNKNOWN";
+          if (wasAudioActive || !Number.isFinite(selectedChannel.phase)) {
+            selectedChannel = demoChannels.find(channel => channel.number === selectedChannel.number) || demoChannels[0];
+            selectedTitle.textContent = `${String(selectedChannel.number).padStart(2, "0")} · ${selectedChannel.name}`;
+          }
+          renderChannels();
+        }
+        wasAudioActive = active;
+      } catch (error) {
+        document.getElementById("capture-message").className = "status error";
+        document.getElementById("capture-message").textContent = error.message;
+      }
+    }
+
+    document.getElementById("asio-refresh").addEventListener("click", refreshAsioDevices);
+    document.getElementById("asio-start").addEventListener("click", async () => {
+      const message = document.getElementById("capture-message");
+      const button = document.getElementById("asio-start");
+      button.disabled = true;
+      message.textContent = "Opening the selected ASIO input device…";
+      try {
+        const response = await fetch("/api/audio/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            deviceName: document.getElementById("asio-device").value,
+            channelCount: Number(document.getElementById("asio-channels").value),
+            sampleRate: Number(document.getElementById("asio-rate").value)
+          })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || "ASIO capture could not start.");
+        await refreshAudioState();
+      } catch (error) {
+        message.className = "status error";
+        message.textContent = error.message;
+      } finally {
+        if (audioState?.active !== true) button.disabled = false;
+      }
+    });
+
+    document.getElementById("asio-stop").addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/audio/stop", { method: "POST" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || "ASIO capture could not stop.");
+        await refreshAudioState();
+      } catch (error) {
+        document.getElementById("capture-message").className = "status error";
+        document.getElementById("capture-message").textContent = error.message;
+      }
+    });
+
+    document.getElementById("discover").addEventListener("click", async () => {
+      const ip = document.getElementById("wing-ip").value.trim();
+      const message = document.getElementById("live-message");
+      const button = document.getElementById("discover");
+      discovered = false;
+      document.getElementById("read-channel").disabled = true;
+      document.getElementById("live-values").hidden = true;
+      button.disabled = true;
+      message.className = "status";
+      message.textContent = "Testing the configured address…";
+      try {
+        const response = await fetch(`/api/console/discover?ip=${encodeURIComponent(ip)}`, { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || "Discovery failed.");
+        discovered = data.firmwareCompatibility === "documented";
+        document.getElementById("console-state").textContent = `Last probe: ${discovered ? "firmware documented" : "firmware unverified"}`;
+        document.getElementById("read-channel").disabled = !discovered;
+        message.className = discovered ? "status ok" : "status error";
+        message.textContent = `${data.name} · ${data.model} · firmware ${data.firmware} · ${data.firmwareCompatibility}.`;
+      } catch (error) {
+        document.getElementById("console-state").textContent = "Console: not connected";
+        message.className = "status error";
+        message.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.getElementById("read-channel").addEventListener("click", async () => {
+      const ip = document.getElementById("wing-ip").value.trim();
+      const channel = Number(document.getElementById("channel-number").value);
+      const message = document.getElementById("live-message");
+      const button = document.getElementById("read-channel");
+      button.disabled = true;
+      message.className = "status";
+      message.textContent = "Reading documented channel parameters…";
+      try {
+        const response = await fetch(`/api/console/channels/${encodeURIComponent(channel)}?ip=${encodeURIComponent(ip)}`, { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || "Channel query failed.");
+        const values = document.getElementById("live-values");
+        values.replaceChildren();
+        values.dataset.retrievedAt = new Date(data.retrievedAt).getTime().toString();
+        for (const [label, value, fieldTime] of [["Channel", `${data.channel} · ${data.name}`, data.nameRetrievedAt], ["Fader", `${data.faderDb} dB`, data.faderRetrievedAt], ["Mute", data.muted ? "Muted" : "Unmuted", data.muteRetrievedAt], ["Source", data.source, null], ["Verified", data.verification, null]]) {
+          const row = document.createElement("div");
+          if (fieldTime) {
+            row.dataset.fieldTime = new Date(fieldTime).getTime().toString();
+            row.dataset.value = value;
+          }
+          const key = document.createElement("span");
+          const val = document.createElement("strong");
+          key.textContent = label;
+          val.textContent = value;
+          row.append(key, val);
+          values.append(row);
+        }
+        updateConsoleFreshness();
+        values.hidden = false;
+        message.className = "status ok";
+        message.textContent = "Console settings retrieved; audio is an independent source and may be simulated or live.";
+      } catch (error) {
+        message.className = "status error";
+        message.textContent = error.message;
+      } finally {
+        button.disabled = !discovered;
+      }
+    });
+
+    document.getElementById("chat-consent").addEventListener("change", (event) => {
+      document.getElementById("chat-send").disabled = !copilotAvailable || !event.target.checked;
+    });
+
+    document.getElementById("chat-send").addEventListener("click", async () => {
+      const question = document.getElementById("chat-question").value.trim();
+      const button = document.getElementById("chat-send");
+      const message = document.getElementById("chat-message");
+      const output = document.getElementById("chat-response");
+      button.disabled = true;
+      message.textContent = document.getElementById("chat-audio-consent").checked
+        ? "Sending your question, console summary, and current derived audio measurements…"
+        : "Sending your question and console summary…";
+      output.textContent = "";
+      try {
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, consent: document.getElementById("chat-consent").checked,
+            includeAudio: document.getElementById("chat-audio-consent").checked })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || data.error || "Chat request failed.");
+        output.textContent = data.response;
+        message.textContent = "Response received. Validate recommendations by listening and checking the console.";
+      } catch (error) {
+        message.className = "status error";
+        message.textContent = error.message;
+      } finally {
+        button.disabled = !copilotAvailable || !document.getElementById("chat-consent").checked;
+      }
+    });
+
+    renderChannels();
+    updateDemo();
+    checkBridge();
+    refreshAsioDevices();
+    refreshAudioState();
+    refreshMappings().catch(error => { document.getElementById("mapping-message").textContent = error.message; });
+    refreshMonitoring();
+    setInterval(updateDemo, 250);
+    setInterval(refreshAudioState, 250);
+    setInterval(refreshLiveAnalysis, 1000);
+    setInterval(refreshMonitoring, 5000);
+    setInterval(updateConsoleFreshness, 1000);
+    setInterval(checkBridge, 5000);
+  </script>
+</body>
+</html>
