@@ -2,6 +2,39 @@
 
 A local-first, read-only engineering advisor for Behringer WING audio and console state. Hardware data is never represented as live until it has been obtained from a connected device. The dashboard's demonstration data is labeled as simulated.
 
+## A quick look
+
+Select a picture to open it at full size.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://github.com/user-attachments/assets/24f8b69d-8dd2-40cc-9001-94cedc849264"><img src="https://github.com/user-attachments/assets/24f8b69d-8dd2-40cc-9001-94cedc849264" width="100%" alt="Wing Routing Viewer showing a synthetic kick-drum channel linked to its sources, buses and main outputs, with two saved-setting checks listed below the graph"></a>
+      <br><b>Wing Routing Viewer</b><br>
+      Open a saved WING snapshot without a mixer connection and follow where a channel's signal is sent. Up to three settings worth checking appear below the graph.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://github.com/user-attachments/assets/beb281db-c73c-430f-9872-f20b33a290d6"><img src="https://github.com/user-attachments/assets/beb281db-c73c-430f-9872-f20b33a290d6" width="100%" alt="3D Mix Universe view with simulated inputs drawn as instruments around the mix, and the kick input marked for possible feedback"></a>
+      <br><b>3D Mix: Universe</b><br>
+      See all inputs together in one scene, with their levels and any alerts, such as possible feedback, shown on the input concerned.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="https://github.com/user-attachments/assets/25198681-daed-487d-8919-8d8a6472e8dc"><img src="https://github.com/user-attachments/assets/25198681-daed-487d-8919-8d8a6472e8dc" width="100%" alt="3D Mix Soundstage view with simulated inputs stacked by frequency from 20 Hz to 20 kHz across a left-to-right stage, with FOH and livestream balance markers"></a>
+      <br><b>3D Mix: Soundstage</b><br>
+      Check the left/right balance of the front-of-house and livestream mixes, with each input's sound laid out from low to high frequencies.
+    </td>
+    <td width="50%" valign="top">
+      <a href="https://github.com/user-attachments/assets/a5e3aeec-4597-4f70-bb8b-a0bb156991ad"><img src="https://github.com/user-attachments/assets/a5e3aeec-4597-4f70-bb8b-a0bb156991ad" width="100%" alt="3D Mix Spectrum view showing five seconds of simulated frequency history from 20 Hz to 20 kHz"></a>
+      <br><b>3D Mix: Spectrum</b><br>
+      Follow how the selected input's sound changes from low to high frequencies over the last few seconds.
+    </td>
+  </tr>
+</table>
+
+_All four pictures show the app's built-in simulated demo data and a synthetic snapshot file. No real console, live audio or personal settings appear in them._
+
 ## Status
 
 This repository contains a local dashboard, read-only WING OSC queries, input-only ASIO capture, audio analysis, and an initial offline `snapshot.8` importer. A prioritized advice feed examines all captured inputs, regardless of which channel is selected. A single console identity probe and a short two-input WING USB ASIO capture have been observed on one setup. Channel queries, mapping, broader capture configurations, performance, and extended stability remain unverified. The requested snapshot-analysis `.docx` was not supplied; its methodology has not been reconstructed.
