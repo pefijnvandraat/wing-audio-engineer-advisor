@@ -166,11 +166,12 @@ app.MapPost("/api/advisor/settings", (HttpContext context, AdvisorSettings setti
 });
 app.MapGet("/api/advice/history", (AdviceTracker tracker, AdviceTrackingService service) =>
     Results.Ok(new { status = service.Status, entries = tracker.Entries(),
+        reviewVersion = 2,
         notice = "Only derived ASIO observations are tracked. Stopped, failed or stale capture does not resolve an issue." }));
 app.MapPost("/api/advice/{id:guid}/status", (HttpContext context, Guid id, AdviceStatusRequest request, AdviceTracker tracker) =>
 {
     if (!IsAllowedOrigin(context, port)) return Results.StatusCode(403);
-    try { return Results.Ok(tracker.SetStatus(id, request.Status, DateTimeOffset.UtcNow)); }
+    try { return Results.Ok(tracker.SetStatus(id, request.Status, DateTimeOffset.UtcNow, request.ExpectedVersion)); }
     catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
     catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
     catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
@@ -367,6 +368,17 @@ app.MapGet("/api/console/channels/{channel:int}", async (
 });
 
 app.MapGet("/api/console/monitor", (ConsoleMonitor monitor) => Results.Ok(monitor.Status));
+app.MapGet("/api/console/channel-inspector/{channel:int}", (int channel, ConsoleStateStore store, ConsoleMonitor monitor) =>
+{
+    if (channel is < 1 or > 40) return Results.BadRequest(new { error = "Channel must be between 1 and 40." });
+    var before = monitor.Status;
+    var result = ChannelInspector.Create(store, before, channel, DateTimeOffset.UtcNow);
+    var after = monitor.Status;
+    if (!after.Active || after.LastError is not null || after.IpAddress != before.IpAddress ||
+        after.StartedAt != before.StartedAt || !after.Channels.Contains(channel))
+        return Results.Ok(ChannelInspector.Create(store, after with { Active = false }, channel, DateTimeOffset.UtcNow));
+    return Results.Ok(result);
+});
 app.MapGet("/api/console/history", (ConsoleStateStore store) => Results.Ok(new
 {
     observations = store.Observations(),

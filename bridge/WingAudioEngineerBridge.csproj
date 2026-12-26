@@ -11,5 +11,11 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\index.html" Link="wwwroot\index.html" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\mix-visuals\dist\wing-original-visuals.js" Link="wwwroot\mix-visuals\wing-original-visuals.js" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\mix-visuals\dist\music-universe-3d-frontend.css" Link="wwwroot\mix-visuals\music-universe-3d-frontend.css" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\mix-visuals\UPSTREAM-LICENSE" Link="wwwroot\mix-visuals\UPSTREAM-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="BuildMixVisuals" BeforeTargets="PrepareForBuild">
+    <Exec Command="npm --prefix &quot;$(MSBuildProjectDirectory)\..\mix-visuals&quot; run build" />
+  </Target>
 </Project>

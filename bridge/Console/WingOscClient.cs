@@ -48,7 +48,10 @@ public class WingOscClient
     private const int OscPort = 2223;
     private const int MaximumResponseBytes = 32768;
     private static readonly Regex FirmwarePattern = new(
-        @"(?<!\d)(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:[-.](?<build>\d+))?",
+        @"\A(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<build>\d+)|-b)?\z",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex ReleaseFirmwarePattern = new(
+        @"\A3\.(?<minor>\d+)-\d+-g[0-9a-f]{7,40}:release\z",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private readonly TimeSpan _timeout;
@@ -312,19 +315,27 @@ public class WingOscClient
 
     public static bool IsFirmwareDocumented(string firmware)
     {
+        if (string.IsNullOrEmpty(firmware)) return false;
+        var release = ReleaseFirmwarePattern.Match(firmware);
+        if (release.Success)
+            return int.TryParse(release.Groups["minor"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var releaseMinor)
+                && releaseMinor >= 1;
+
         var match = FirmwarePattern.Match(firmware);
         if (!match.Success ||
             !int.TryParse(match.Groups["major"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var major) ||
+            major != 3 ||
             !int.TryParse(match.Groups["minor"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minor) ||
             !int.TryParse(match.Groups["patch"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var patch))
         {
             return false;
         }
 
-        var build = match.Groups["build"].Success &&
-            int.TryParse(match.Groups["build"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedBuild)
-                ? parsedBuild
-                : 0;
+        if (match.Groups["build"].Success &&
+            !int.TryParse(match.Groups["build"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            return false;
+        var build = match.Groups["build"].Success
+            ? int.Parse(match.Groups["build"].Value, CultureInfo.InvariantCulture) : 0;
         var version = new Version(major, minor, patch, build);
         return version >= new Version(3, 0, 6, 27);
     }
