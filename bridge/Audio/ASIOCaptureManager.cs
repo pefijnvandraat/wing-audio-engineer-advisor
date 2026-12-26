@@ -38,6 +38,7 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
     private readonly AudioMappings _mappings;
     private readonly AdvisorSettings _advisorSettings;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private AsioDriverThread? _driverThread;
     private AsioDevice? _device;
     private Channel<AudioBlock>? _queue;
     private Task? _processingTask;
@@ -171,68 +172,85 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                 throw new ArgumentException("The selected ASIO device is not in the current device list.", nameof(deviceName));
             }
 
-            var device = AsioDevice.Open(deviceName);
+            _driverThread ??= new AsioDriverThread();
+            AsioDevice? device = null;
             try
             {
-                var availableInputs = device.Capabilities.AllInputChannels.Length;
-                if (inputChannels > availableInputs)
+                return await _driverThread.InvokeAsync(() =>
                 {
-                    throw new ArgumentOutOfRangeException(
-                        nameof(inputChannels),
-                        $"The selected driver exposes {availableInputs} input channels.");
-                }
+                    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("ASIO requires Windows.");
+                    device = AsioDevice.Open(deviceName);
+                    var availableInputs = device.Capabilities.AllInputChannels.Length;
+                    if (inputChannels > availableInputs)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(inputChannels),
+                            $"The selected driver exposes {availableInputs} input channels.");
+                    }
 
-                if (!device.IsSampleRateSupported(sampleRate))
-                {
-                    throw new NotSupportedException($"The selected ASIO driver does not support {sampleRate} Hz.");
-                }
+                    if (!device.IsSampleRateSupported(sampleRate))
+                    {
+                        throw new NotSupportedException($"The selected ASIO driver does not support {sampleRate} Hz.");
+                    }
 
-                device.InitRecording(new AsioRecordingOptions
-                {
-                    InputChannels = Enumerable.Range(0, inputChannels).ToArray(),
-                    SampleRate = sampleRate
+                    if (device.CurrentSampleRate != sampleRate)
+                    {
+                        throw new InvalidOperationException(
+                            $"The driver is currently running at {device.CurrentSampleRate} Hz, not {sampleRate} Hz. Select its current rate; the advisor will not change it.");
+                    }
+
+                    device.InitRecording(new AsioRecordingOptions
+                    {
+                        InputChannels = Enumerable.Range(0, inputChannels).ToArray()
+                    });
+                    var queue = Channel.CreateBounded<AudioBlock>(new BoundedChannelOptions(QueueCapacity)
+                    {
+                        FullMode = BoundedChannelFullMode.Wait,
+                        SingleReader = true,
+                        SingleWriter = true
+                    });
+
+                    _inputChannels = inputChannels;
+                    Volatile.Write(ref _window, new AudioWindow(inputChannels, device.CurrentSampleRate));
+                    Volatile.Write(ref _loudness, device.CurrentSampleRate == 48000
+                        ? new KWeightedLoudness(inputChannels, device.CurrentSampleRate) : null);
+                    Volatile.Write(ref _spectralResult, null);
+                    _queue = queue;
+                    _processingTask = Task.Run(() => ProcessBlocksAsync(queue.Reader));
+                    Interlocked.Exchange(ref _overruns, 0);
+                    Interlocked.Exchange(ref _sequence, 0);
+                    Interlocked.Exchange(ref _lastDroppedSequence, 0);
+                    Interlocked.Exchange(ref _lastProcessedSequence, 0);
+                    Volatile.Write(ref _lastError, null);
+                    Volatile.Write(ref _state, new AudioCaptureState(
+                        true,
+                        deviceName,
+                        device.CurrentSampleRate,
+                        inputChannels,
+                        0,
+                        0,
+                        null,
+                        DateTimeOffset.UtcNow,
+                        Array.Empty<AudioMeasurement>(), Array.Empty<AudioAdvice>(), null, null, Guid.NewGuid()));
+
+                    device.AudioCaptured += OnAudioCaptured;
+                    device.DriverResetRequest += OnDriverResetRequest;
+                    device.Start();
+                    _device = device;
+                    return State;
                 });
-                var queue = Channel.CreateBounded<AudioBlock>(new BoundedChannelOptions(QueueCapacity)
-                {
-                    FullMode = BoundedChannelFullMode.Wait,
-                    SingleReader = true,
-                    SingleWriter = true
-                });
-
-                _inputChannels = inputChannels;
-                Volatile.Write(ref _window, new AudioWindow(inputChannels, device.CurrentSampleRate));
-                Volatile.Write(ref _loudness, device.CurrentSampleRate == 48000
-                    ? new KWeightedLoudness(inputChannels, device.CurrentSampleRate) : null);
-                Volatile.Write(ref _spectralResult, null);
-                _queue = queue;
-                _processingTask = Task.Run(() => ProcessBlocksAsync(queue.Reader));
-                Interlocked.Exchange(ref _overruns, 0);
-                Interlocked.Exchange(ref _sequence, 0);
-                Interlocked.Exchange(ref _lastDroppedSequence, 0);
-                Interlocked.Exchange(ref _lastProcessedSequence, 0);
-                Volatile.Write(ref _lastError, null);
-                Volatile.Write(ref _state, new AudioCaptureState(
-                    true,
-                    deviceName,
-                    device.CurrentSampleRate,
-                    inputChannels,
-                    0,
-                    0,
-                    null,
-                    DateTimeOffset.UtcNow,
-                    Array.Empty<AudioMeasurement>(), Array.Empty<AudioAdvice>(), null, null, Guid.NewGuid()));
-
-                device.AudioCaptured += OnAudioCaptured;
-                device.DriverResetRequest += OnDriverResetRequest;
-                device.Start();
-                _device = device;
-                return State;
             }
             catch (Exception exception)
             {
                 try
                 {
-                    device.Dispose();
+                    if (device is not null)
+                        await _driverThread.InvokeAsync(() =>
+                        {
+                            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("ASIO requires Windows.");
+                            device.Dispose();
+                            return true;
+                        });
                 }
                 finally
                 {
@@ -277,12 +295,17 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                 throw new PlatformNotSupportedException("ASIO capture is supported only on Windows.");
             }
 
-            device.AudioCaptured -= OnAudioCaptured;
-            device.DriverResetRequest -= OnDriverResetRequest;
             Exception? failure = null;
             try
             {
-                device.Stop();
+                await _driverThread!.InvokeAsync(() =>
+                {
+                    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("ASIO requires Windows.");
+                    device.AudioCaptured -= OnAudioCaptured;
+                    device.DriverResetRequest -= OnDriverResetRequest;
+                    device.Stop();
+                    return true;
+                });
             }
             catch (Exception exception)
             {
@@ -307,7 +330,12 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
             {
                 try
                 {
-                    device.Dispose();
+                    await _driverThread!.InvokeAsync(() =>
+                    {
+                        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("ASIO requires Windows.");
+                        device.Dispose();
+                        return true;
+                    });
                 }
                 catch (Exception exception)
                 {
@@ -432,8 +460,12 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
                     accumulator = new AudioAdviceAccumulator(_inputChannels);
                     tones = new SustainedToneTracker(_inputChannels);
                     var state = Volatile.Read(ref _state);
-                    Volatile.Write(ref _state, state with { Advice = Array.Empty<AudioAdvice>(), AdviceEvaluatedAt = null,
-                        ContinuityEpoch = state.ContinuityEpoch + 1 });
+                    Volatile.Write(ref _state, state with
+                    {
+                        Advice = Array.Empty<AudioAdvice>(),
+                        AdviceEvaluatedAt = null,
+                        ContinuityEpoch = state.ContinuityEpoch + 1
+                    });
                 }
                 previousSequence = block.Sequence;
                 previousCapturedAt = capturedAt;
@@ -514,8 +546,12 @@ public sealed class ASIOCaptureManager : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync(CancellationToken.None);
-        _lifecycleGate.Dispose();
+        try { await StopAsync(CancellationToken.None); }
+        finally
+        {
+            if (OperatingSystem.IsWindows()) _driverThread?.Dispose();
+            _lifecycleGate.Dispose();
+        }
     }
 
     private readonly record struct AudioBlock(float[] Samples, int SampleCount, int Frames, DateTimeOffset CapturedAt, long Sequence);

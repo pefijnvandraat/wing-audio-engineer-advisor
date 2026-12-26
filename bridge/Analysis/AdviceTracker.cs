@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace WingAudioEngineerBridge.Analysis;
 
@@ -7,7 +9,8 @@ public sealed record TrackedAdvice(Guid Id, Guid CaptureId, string Group, string
     int? RelatedInput, string Severity, string Message, string Source, DateTimeOffset FirstSeenAt,
     DateTimeOffset LastSeenAt, string Status, IReadOnlyList<AdviceTransition> Transitions,
     string? Evidence = null, string? Interpretation = null, string? SuggestedAction = null,
-    string? Confidence = null, string? Verification = null);
+    string? Confidence = null, string? Verification = null, long Version = 0,
+    string? AcknowledgedSeverity = null, double? AcknowledgedMetric = null, bool? UrgentEpisodeActive = null);
 
 public sealed class AdviceTracker
 {
@@ -17,6 +20,7 @@ public sealed class AdviceTracker
     private List<TrackedAdvice> _entries = new();
     private Dictionary<(Guid Capture, string Group), DateTimeOffset> _lastEvaluated = new();
     private Dictionary<Guid, int> _missing = new();
+    private Dictionary<Guid, int> _urgentMissing = new();
 
     public AdviceTracker(string? path = null)
     {
@@ -37,6 +41,7 @@ public sealed class AdviceTracker
         {
             _lastEvaluated.Clear();
             _missing.Clear();
+            _urgentMissing.Clear();
         }
     }
 
@@ -46,7 +51,10 @@ public sealed class AdviceTracker
         {
             _lastEvaluated.Remove((captureId, group));
             foreach (var entry in _entries.Where(entry => entry.CaptureId == captureId && entry.Group == group))
+            {
                 _missing.Remove(entry.Id);
+                _urgentMissing.Remove(entry.Id);
+            }
         }
     }
 
@@ -64,6 +72,7 @@ public sealed class AdviceTracker
             var contiguous = previous != default && evaluatedAt - previous <= TimeSpan.FromSeconds(2.5);
             var updated = _entries.ToList();
             var missing = new Dictionary<Guid, int>(_missing);
+            var urgentMissing = new Dictionary<Guid, int>(_urgentMissing);
             var seen = new HashSet<Guid>();
             foreach (var item in advice)
             {
@@ -75,20 +84,34 @@ public sealed class AdviceTracker
                     entry = new TrackedAdvice(Guid.NewGuid(), captureId, group, item.Kind!, item.Input, item.RelatedInput,
                         item.Severity, item.Message, item.Source, evaluatedAt, evaluatedAt, "NEW",
                         new[] { new AdviceTransition("NEW", evaluatedAt, "Observed") }, item.Evidence, item.Interpretation,
-                        item.SuggestedAction, item.Confidence, item.Verification);
+                        item.SuggestedAction, item.Confidence, item.Verification, UrgentEpisodeActive: IsUrgent(item.Kind, item.Severity));
                     updated.Add(entry);
                 }
                 else
                 {
-                    var escalated = SeverityRank(item.Severity) > SeverityRank(updated[index].Severity);
+                    var previousEntry = updated[index];
+                    var reviewed = previousEntry.Status is "ACKNOWLEDGED" or "MONITORING";
+                    var wasUrgent = previousEntry.UrgentEpisodeActive ?? IsUrgent(previousEntry.Kind, previousEntry.Severity);
+                    var isUrgent = IsUrgent(item.Kind, item.Severity);
+                    var urgentCount = isUrgent ? 0 : contiguous ? urgentMissing.GetValueOrDefault(previousEntry.Id) + 1 : 0;
+                    urgentMissing[previousEntry.Id] = urgentCount;
+                    var urgentActive = isUrgent || (wasUrgent && urgentCount < 3);
+                    var baselineSeverity = previousEntry.AcknowledgedSeverity ?? previousEntry.Severity;
+                    var baselineMetric = previousEntry.AcknowledgedSeverity is null
+                        ? Metric(previousEntry.Kind, previousEntry.Evidence, previousEntry.Message)
+                        : previousEntry.AcknowledgedMetric;
+                    var worsened = reviewed && ((isUrgent && !wasUrgent) || SeverityRank(item.Severity) > SeverityRank(baselineSeverity) ||
+                        Worsened(item.Kind, Metric(item.Kind, item.Evidence, item.Message), baselineMetric));
                     entry = updated[index] with { Severity = item.Severity, Message = item.Message,
                         Source = item.Source, LastSeenAt = evaluatedAt, Evidence = item.Evidence,
                         Interpretation = item.Interpretation, SuggestedAction = item.SuggestedAction,
-                        Confidence = item.Confidence, Verification = item.Verification };
+                        Confidence = item.Confidence, Verification = item.Verification, Version = previousEntry.Version + 1,
+                        AcknowledgedSeverity = reviewed ? baselineSeverity : null,
+                        AcknowledgedMetric = reviewed ? baselineMetric : null, UrgentEpisodeActive = urgentActive };
                     if (entry.Status == "RESOLVED")
                         entry = Transition(entry, "NEW", evaluatedAt, "Observed again");
-                    else if (escalated && entry.Status != "NEW")
-                        entry = Transition(entry, "NEW", evaluatedAt, "Severity increased");
+                    else if (worsened)
+                        entry = Transition(entry, "NEW", evaluatedAt, "Observation worsened");
                     updated[index] = entry;
                 }
                 seen.Add(entry.Id);
@@ -101,6 +124,13 @@ public sealed class AdviceTracker
                     continue;
                 var count = contiguous ? missing.GetValueOrDefault(entry.Id) + 1 : 0;
                 missing[entry.Id] = count;
+                var urgentCount = contiguous ? urgentMissing.GetValueOrDefault(entry.Id) + 1 : 0;
+                urgentMissing[entry.Id] = urgentCount;
+                if (urgentCount >= 3 && (entry.UrgentEpisodeActive ?? IsUrgent(entry.Kind, entry.Severity)))
+                {
+                    entry = entry with { UrgentEpisodeActive = false, Version = entry.Version + 1 };
+                    updated[index] = entry;
+                }
                 if (count >= 3)
                 {
                     updated[index] = Transition(entry, "RESOLVED", evaluatedAt, "Not observed in three consecutive evaluated windows");
@@ -112,7 +142,9 @@ public sealed class AdviceTracker
             _entries = updated;
             var validIds = updated.Where(entry => entry.CaptureId == captureId).Select(entry => entry.Id).ToHashSet();
             foreach (var id in missing.Keys.Where(id => !validIds.Contains(id)).ToArray()) missing.Remove(id);
+            foreach (var id in urgentMissing.Keys.Where(id => !validIds.Contains(id)).ToArray()) urgentMissing.Remove(id);
             _missing = missing;
+            _urgentMissing = urgentMissing;
             _lastEvaluated[groupKey] = evaluatedAt;
             foreach (var key in _lastEvaluated.Keys.Where(key => key.Capture != captureId).ToArray())
                 _lastEvaluated.Remove(key);
@@ -120,7 +152,7 @@ public sealed class AdviceTracker
         }
     }
 
-    public TrackedAdvice SetStatus(Guid id, string status, DateTimeOffset now)
+    public TrackedAdvice SetStatus(Guid id, string status, DateTimeOffset now, long? expectedVersion = null)
     {
         if (status is not ("ACKNOWLEDGED" or "MONITORING" or "RESOLVED"))
             throw new ArgumentException("Choose ACKNOWLEDGED, MONITORING, or RESOLVED.");
@@ -130,10 +162,16 @@ public sealed class AdviceTracker
             var index = updated.FindIndex(entry => entry.Id == id);
             if (index < 0) throw new KeyNotFoundException("Advice was not found.");
             var entry = updated[index];
+            if (expectedVersion.HasValue && entry.Version != expectedVersion.Value)
+                throw new InvalidOperationException("The observation changed; review its latest state before saving.");
             if (entry.Status == "RESOLVED" && status != "RESOLVED")
                 throw new InvalidOperationException("Resolved advice can reopen only when it is observed again.");
             if (entry.Status == status) return entry;
-            entry = Transition(entry, status, now, "User action");
+            entry = Transition(entry with {
+                AcknowledgedSeverity = status is "ACKNOWLEDGED" or "MONITORING" ? entry.Severity : null,
+                AcknowledgedMetric = status is "ACKNOWLEDGED" or "MONITORING"
+                    ? Metric(entry.Kind, entry.Evidence, entry.Message) : null
+            }, status, now, "User action");
             updated[index] = entry;
             Persist(updated);
             _entries = updated;
@@ -145,9 +183,31 @@ public sealed class AdviceTracker
         ? kind is "PEAK" or "LOW_CREST"
         : kind is "LOW_FREQUENCY" or "SUSTAINED_TONE" or "POSSIBLE_FEEDBACK_GROWTH" or "SPECTRAL_OVERLAP";
     private static int SeverityRank(string severity) => severity switch { "HIGH" => 2, "WARNING" => 1, _ => 0 };
+    private static bool IsUrgent(string? kind, string severity) => severity == "HIGH" || kind == "POSSIBLE_FEEDBACK_GROWTH";
+
+    private static double? Metric(string? kind, string? evidence, string? message)
+    {
+        var pattern = kind switch
+        {
+            "PEAK" => @"Peak\s+([-+]?\d+(?:\.\d+)?)\s*dBFS",
+            "LOW_CREST" => @"crest factor\s+([-+]?\d+(?:\.\d+)?)\s*dB",
+            "LOW_FREQUENCY" => @"(\d+(?:\.\d+)?)%",
+            "POSSIBLE_FEEDBACK_GROWTH" => @"rose approximately\s+([-+]?\d+(?:\.\d+)?)\s*dB",
+            _ => null
+        };
+        if (pattern is null) return null;
+        var match = Regex.Match(evidence ?? message ?? "", pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        return match.Success && double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            ? value : null;
+    }
+
+    private static bool Worsened(string? kind, double? value, double? reference) =>
+        value.HasValue && reference.HasValue &&
+        (kind == "LOW_CREST" ? value <= reference - 1 : value >= reference + 1);
 
     private static TrackedAdvice Transition(TrackedAdvice entry, string status, DateTimeOffset at, string reason) =>
-        entry with { Status = status, Transitions = entry.Transitions.Append(new AdviceTransition(status, at, reason)).TakeLast(32).ToArray() };
+        entry with { Status = status, Version = entry.Version + 1,
+            Transitions = entry.Transitions.Append(new AdviceTransition(status, at, reason)).TakeLast(32).ToArray() };
 
     private void Persist(IReadOnlyList<TrackedAdvice> entries)
     {

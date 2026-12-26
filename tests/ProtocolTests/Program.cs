@@ -7,15 +7,24 @@ using WingAudioEngineerBridge.Audio;
 using WingAudioEngineerBridge.Console;
 using WingAudioEngineerBridge.Services;
 
+if (args.Contains("--print-demo-json", StringComparer.Ordinal))
+{
+    Console.WriteLine(JsonSerializer.Serialize(DemoAdviceProvider.Create(DateTimeOffset.UtcNow),
+        new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+    return;
+}
+
 var checks = new (string Name, Action Run)[]
 {
     ("read-only query encoding", ReadOnlyQueryEncoding),
     ("read-only channel node dump", ReadOnlyNodeDump),
+    ("filtered channel inspector", FilteredChannelInspector),
     ("OSC response parsing", OscResponseParsing),
     ("malformed OSC rejection", MalformedOscRejection),
     ("firmware compatibility", FirmwareCompatibility),
     ("peak RMS and clipping analysis", PeakRmsAndClipping),
     ("interleaved per-channel analysis", InterleavedChannelMeasurements),
+    ("ASIO driver STA lifecycle", AsioDriverThreadAffinity),
     ("capture continuity gaps", CaptureGaps),
     ("rolling spectrum and stereo", RollingSpectrumAndStereo),
     ("K-weighted stereo loudness", StereoLoudness),
@@ -41,6 +50,7 @@ var checks = new (string Name, Action Run)[]
     ("audio mapping persistence", MappingPersistence),
     ("CSV report safety and freshness", CsvReportSafety),
     ("advice lifecycle and gaps", AdviceLifecycle),
+    ("feedback growth advice tracking", FeedbackGrowthTracking),
     ("configurable peak thresholds", ConfigurablePeakThresholds),
     ("time-aligned change comparisons", TimeAlignedComparisons),
     ("offline snapshot import and comparison", SnapshotImport),
@@ -52,8 +62,42 @@ var checks = new (string Name, Action Run)[]
     ("Copilot offline client configuration", CopilotOfflineConfiguration)
 };
 
+static void FilteredChannelInspector()
+{
+    var now = DateTimeOffset.UtcNow;
+    var store = new ConsoleStateStore();
+    var fields = new Dictionary<string, WingNodeValue>
+    {
+        ["main.1.on"] = new("1", "1", false),
+        ["main.1.lvl"] = new("-5.0", "-5.0", false),
+        ["main.1.pre"] = new("0", "0", false),
+        ["send.2.on"] = new("1", "1", false),
+        ["send.2.lvl"] = new("-oo", "-oo", false),
+        ["send.2.mode"] = new("PRE", "PRE", false),
+        ["preins.on"] = new("1", "1", false),
+        ["preins.ins"] = new("FX3", "FX3", false),
+        ["send.3.lvl"] = new("999", "999", false),
+        ["name"] = new("\"private\"", "private", true),
+        ["postins.$stat"] = new("OK", "OK", false)
+    };
+    store.SaveDump("192.0.2.1", new ReadOnlyChannelDump(1, fields, now, "synthetic", "synthetic"));
+    var monitor = new ConsoleMonitorStatus(true, "192.0.2.1", new[] { 1 }, now, null, now.AddSeconds(-1));
+    var result = ChannelInspector.Create(store, monitor, 1, now);
+    Assert(result.Available && result.Sends.Count == 2 && result.Inserts.Count == 1, "Only valid allowlisted fields should be projected.");
+    Assert(result.Sends[0] is { Destination: "Main 1", LevelDb: -5, Enabled: true, Mode: "POST" }, "Main send projection is wrong.");
+    Assert(result.Sends[1] is { Destination: "Bus 2", Silence: true, Mode: "PRE" }, "Bus send projection is wrong.");
+    Assert(result.Inserts[0] is { Slot: "FX3", Enabled: true }, "Insert projection is wrong.");
+    Assert(!JsonSerializer.Serialize(result).Contains("private") && !JsonSerializer.Serialize(result).Contains("$stat"),
+        "Unrelated and reflected raw node data must not be exposed.");
+    Assert(!ChannelInspector.Create(store, monitor, 1, now.AddSeconds(31)).Available, "Stale nodes must not be exposed.");
+    Assert(!ChannelInspector.Create(store, monitor with { StartedAt = now.AddSeconds(1) }, 1, now).Available, "Previous sessions must not be exposed.");
+    Assert(!ChannelInspector.Create(store, monitor with { IpAddress = "192.0.2.2" }, 1, now).Available, "Other consoles must not be exposed.");
+    Assert(!ChannelInspector.Create(store, monitor with { LastError = "synthetic" }, 1, now).Available, "Failed monitoring must not be exposed.");
+}
+
 foreach (var check in checks)
 {
+    if (args.Length > 0 && !args.Contains(check.Name, StringComparer.OrdinalIgnoreCase)) continue;
     check.Run();
     Console.WriteLine($"PASS {check.Name}");
 }
@@ -154,10 +198,33 @@ static void FirmwareCompatibility()
 {
     Assert(WingOscClient.IsFirmwareDocumented("3.0.6-27"), "Firmware floor should be accepted.");
     Assert(WingOscClient.IsFirmwareDocumented("3.1.3-b"), "Newer documented firmware should be accepted.");
+    Assert(WingOscClient.IsFirmwareDocumented("3.1-0-gabcdef12:release"), "Two-part release firmware above the floor should be accepted.");
     Assert(!WingOscClient.IsFirmwareDocumented("3.0.6-26"), "Firmware below the documented floor must be rejected.");
     Assert(!WingOscClient.IsFirmwareDocumented("unknown"), "Unknown firmware must be rejected.");
+    foreach (var invalid in new[] { "3.0-0-gabcdef12:release", "2.9-0-gabcdef12:release",
+        "4.0-0-gabcdef12:release", "3.1-0-gabcdef12:beta", "3.1-0-gabcdef12:release-extra",
+        "3.1-0-gxyz:release", "prefix3.1.3", "3.1.3-rc1", "4.0.0", "3.0.6",
+        "3.1.3-999999999999999999999" })
+        Assert(!WingOscClient.IsFirmwareDocumented(invalid), $"Ambiguous or unsupported firmware '{invalid}' must be rejected.");
     Assert(WingOscClient.IsPrivateIPv4(IPAddress.Parse("192.168.1.62")), "Private LAN addresses should be accepted.");
     Assert(!WingOscClient.IsPrivateIPv4(IPAddress.Parse("203.0.113.10")), "Public addresses must be rejected.");
+}
+
+static void AsioDriverThreadAffinity()
+{
+    if (!OperatingSystem.IsWindows()) return;
+    Assert(new NAudio.Wave.AsioRecordingOptions().SampleRate is null,
+        "Recording must retain the driver's current sample rate.");
+    using var driverThread = new AsioDriverThread();
+    var first = driverThread.InvokeAsync(() => (Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()))
+        .GetAwaiter().GetResult();
+    var second = driverThread.InvokeAsync(() => (Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()))
+        .GetAwaiter().GetResult();
+    Assert(first == second && first.Item2 == ApartmentState.STA, "Driver operations must share a dedicated STA thread.");
+    AssertThrows<InvalidOperationException>(() => driverThread.InvokeAsync<int>(() => throw new InvalidOperationException("Synthetic failure"))
+        .GetAwaiter().GetResult());
+    Assert(driverThread.InvokeAsync(() => Environment.CurrentManagedThreadId).GetAwaiter().GetResult() == first.Item1,
+        "A failed driver operation must not kill the lifecycle thread.");
 }
 
 static void PeakRmsAndClipping()
@@ -863,6 +930,74 @@ static void AdviceLifecycle()
         var anotherCapture = Guid.NewGuid();
         tracker.Observe(anotherCapture, "LEVEL", later.AddSeconds(1), new[] { Peak(2, later.AddSeconds(1)) });
         Assert(tracker.Entries().Count == 3, "Different capture sessions must not share observation identity.");
+    }
+    finally
+    {
+        if (File.Exists(path)) File.Delete(path);
+        if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp");
+        if (Directory.Exists(directory)) Directory.Delete(directory);
+    }
+}
+
+static void FeedbackGrowthTracking()
+{
+    var now = DateTimeOffset.UtcNow;
+    AudioAdvice Feedback(DateTimeOffset at, double growth) => new(3, "WARNING", "A growing tone.", "ASIO input FFT",
+        at, "POSSIBLE_FEEDBACK_GROWTH", Evidence: $"Relative narrow-band level proxy rose approximately {growth.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)} dB");
+    var feedback = Feedback(now, 4);
+    var level = new AudioAdvice(2, "HIGH", "Peak.", "ASIO input samples", now, "PEAK");
+    var selected = AdviceTrackingService.SelectGroupAdvice(new[] { feedback, level }, "SPECTRAL");
+    Assert(selected.Length == 1 && selected[0].Kind == "POSSIBLE_FEEDBACK_GROWTH",
+        "Feedback growth must be included in the spectral tracking group only.");
+    var directory = Path.Combine(Path.GetTempPath(), $"wing-feedback-{Guid.NewGuid():N}");
+    var path = Path.Combine(directory, "advice.json");
+    try
+    {
+        var tracker = new AdviceTracker(path);
+        var capture = Guid.NewGuid();
+        tracker.Observe(capture, "SPECTRAL", now, selected);
+        var initial = tracker.Entries().Single();
+        var acknowledged = tracker.SetStatus(initial.Id, "ACKNOWLEDGED", now, initial.Version);
+        Assert(new AdviceTracker(path).Entries().Single().Status == "ACKNOWLEDGED", "Feedback acknowledgement must survive reload.");
+        tracker = new AdviceTracker(path);
+        var later = now.AddSeconds(1);
+        tracker.Observe(capture, "SPECTRAL", later, new[] { Feedback(later, 4.5) });
+        Assert(tracker.Entries().Single().Status == "ACKNOWLEDGED", "Small changes must not reopen an acknowledgement.");
+        AssertThrows<InvalidOperationException>(() => tracker.SetStatus(initial.Id, "MONITORING", later, acknowledged.Version));
+        later = now.AddSeconds(2);
+        tracker.Observe(capture, "SPECTRAL", later, new[] { Feedback(later, 5) });
+        Assert(new AdviceTracker(path).Entries().Single().Status == "NEW", "A one-dB worsening must persist as new.");
+        tracker = new AdviceTracker(path);
+        tracker.Observe(capture, "SPECTRAL", later, new[] { Feedback(later, 5) });
+        var current = tracker.Entries().Single();
+        tracker.SetStatus(current.Id, "MONITORING", later, current.Version);
+        for (var index = 3; index <= 5; index++)
+            tracker.Observe(capture, "SPECTRAL", now.AddSeconds(index), Array.Empty<AudioAdvice>());
+        Assert(new AdviceTracker(path).Entries().Single().Status == "RESOLVED", "Three clean windows must persist resolution.");
+        tracker = new AdviceTracker(path);
+        later = now.AddSeconds(6);
+        tracker.Observe(capture, "SPECTRAL", later, new[] { Feedback(later, 4) });
+        Assert(new AdviceTracker(path).Entries().Single().Status == "NEW", "Feedback recurrence must persist as new.");
+        AudioAdvice Peak(DateTimeOffset at, string severity) => new(5, severity, "Measured peak.", "ASIO input samples",
+            at, "PEAK", Evidence: "Peak -2.0 dBFS");
+        tracker.Observe(capture, "LEVEL", now, new[] { Peak(now, "HIGH") });
+        var peak = tracker.Entries().Single(item => item.Kind == "PEAK");
+        tracker.SetStatus(peak.Id, "ACKNOWLEDGED", now, peak.Version);
+        later = now.AddSeconds(1);
+        tracker.Observe(capture, "LEVEL", later, new[] { Peak(later, "WARNING") });
+        later = now.AddSeconds(2);
+        tracker.Observe(capture, "LEVEL", later, new[] { Peak(later, "HIGH") });
+        Assert(tracker.Entries().Single(item => item.Kind == "PEAK").Status == "ACKNOWLEDGED",
+            "An urgent reading returning after one clean window must stay acknowledged.");
+        for (var index = 3; index <= 5; index++)
+        {
+            later = now.AddSeconds(index);
+            tracker.Observe(capture, "LEVEL", later, new[] { Peak(later, "WARNING") });
+        }
+        later = now.AddSeconds(6);
+        tracker.Observe(capture, "LEVEL", later, new[] { Peak(later, "HIGH") });
+        Assert(new AdviceTracker(path).Entries().Single(item => item.Kind == "PEAK").Status == "NEW",
+            "An urgent reading recurring after three clean windows must reopen in persisted history.");
     }
     finally
     {

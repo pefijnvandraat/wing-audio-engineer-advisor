@@ -60,14 +60,20 @@ public sealed class AdviceTrackingService : BackgroundService
             _tracker.BreakContinuity(captureId, group);
             return false;
         }
-        var advice = state.Advice.Where(item => group == "LEVEL"
-            ? item.Kind is "PEAK" or "LOW_CREST"
-            : item.Kind is "LOW_FREQUENCY" or "SUSTAINED_TONE" or "SPECTRAL_OVERLAP").ToArray();
+        var advice = SelectGroupAdvice(state.Advice, group);
         if (advice.Any(item => item.ObservedAt != evaluatedAt))
         {
             _tracker.BreakContinuity(captureId, group);
             return false;
         }
         return _tracker.Observe(captureId, group, evaluatedAt.Value, advice);
+    }
+
+    public static AudioAdvice[] SelectGroupAdvice(IReadOnlyList<AudioAdvice> advice, string group)
+    {
+        if (group is not ("LEVEL" or "SPECTRAL")) throw new ArgumentException("Unknown advice group.", nameof(group));
+        return advice.Where(item => group == "LEVEL"
+            ? item.Kind is "PEAK" or "LOW_CREST"
+            : item.Kind is "LOW_FREQUENCY" or "SUSTAINED_TONE" or "POSSIBLE_FEEDBACK_GROWTH" or "SPECTRAL_OVERLAP").ToArray();
     }
 }
